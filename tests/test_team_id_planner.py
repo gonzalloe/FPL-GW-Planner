@@ -83,6 +83,32 @@ class TeamIDPlannerTests(unittest.TestCase):
         server.limiter.enabled=False
         self.client=server.app.test_client()
 
+    def test_chip_inventory_uses_planning_gw_and_blocks_consecutive_free_hits(self):
+        self.bootstrap["events"] = [
+            {"id": 19, "is_current": True, "is_next": False},
+            {"id": 20, "is_current": False, "is_next": True},
+        ]
+        self.team["chips"].append({"name": "freehit", "event": 19})
+        self.team["picks"][0]["selling_price"] = 48
+        with (
+            patch.dict(server._response_cache, clear=True),
+            patch.object(server, "_cached_predictions", return_value=(self.preds, {"gameweek": 20}, "fresh")),
+            patch("data_fetcher.fetch_bootstrap", return_value=self.bootstrap),
+            patch("data_fetcher.fetch_fixtures", return_value=self.fixtures),
+            patch("data_fetcher.build_player_map", return_value=self.players),
+            patch("data_fetcher.build_team_map", return_value=self.teams),
+        ):
+            response = self.client.get("/api/season-chips")
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertEqual(response.json["current_half"], 2)
+        self.assertEqual(response.json["from_gw"], 20)
+        self.assertEqual(response.json["user_chips_available"], ["BB", "TC", "FH", "WC"])
+        fh = response.json["chip_analysis"]["FH"]["all_scores"]
+        self.assertEqual(fh[0]["reason_code"], "CONSECUTIVE_FREE_HITS")
+        self.assertIsNone(fh[0]["score"])
+        self.assertEqual(fh[1]["estimated_budget"], 77.0)
+        self.assertEqual(fh[1]["unknown_selling_prices"], 14)
+
     def test_team_id_import_without_private_account(self):
         response=self.client.get('/api/my-team?id=101')
         self.assertEqual(response.status_code,200)

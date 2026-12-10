@@ -9,7 +9,10 @@ Preseason behavior:
 - Scores are returned as None rather than misleading 0/5 values.
 """
 import math
+from collections import Counter, defaultdict
+from functools import lru_cache
 from types import SimpleNamespace
+from config import MAX_PER_TEAM, POSITION_LIMITS, SQUAD_SIZE, STARTING_XI
 from data_fetcher import (
     get_dgw_teams,
     get_bgw_teams,
@@ -172,41 +175,6 @@ class SeasonChipPlanner:
     # ------------------------------------------------------------------
     # Fixture helper
     # ------------------------------------------------------------------
-
-    def _lightweight_fixture_ease(self, gw, player_ids):
-        if not player_ids:
-            return 0.0
-
-        total = 0.0
-        count = 0
-
-        for pid in player_ids:
-            player = self.engine.players.get(pid)
-
-            if not player:
-                continue
-
-            team_id = player.get("team")
-
-            if not team_id:
-                continue
-
-            fixtures = get_player_fixtures(
-                team_id,
-                gw,
-                self.fixtures
-            )
-
-            for fixture in fixtures:
-                fdr = fixture.get("fdr", 3)
-
-                # FDR 3 = neutral
-                # FDR 1/2 = positive
-                # FDR 4/5 = negative
-                total += 3 - fdr
-                count += 1
-
-        return total / count if count else 0.0
 
     def _neutral_baseline(self, base):
         neutral = base.get("neutral_xpts")
@@ -621,6 +589,8 @@ class SeasonChipPlanner:
         chips_available=None,
         current_squad_ids=None,
         bank=0.0,
+        selling_prices=None,
+        free_hit_used_gws=(),
     ):
         """
         Scan all remaining GWs and score each chip.
@@ -660,7 +630,7 @@ class SeasonChipPlanner:
             and not current_squad_ids
         )
         print(
-            f"[CHIP] Analyze season: GW{self.next_gw}-38 | "
+            f"[CHIP] Analyze season: GW{self.next_gw}-{max_gw} | "
             f"squad={len(current_squad_ids) if current_squad_ids else 0} | "
             f"preseason={preseason}"
         )
@@ -769,25 +739,18 @@ class SeasonChipPlanner:
             for chip in chips_available
         }
 
-        for gw in remaining_gws:
+        if self._baseline_predictions and not hasattr(self.engine, "predict_player"):
+            self._target_prediction_cache[("full", self.next_gw)] = self._baseline_predictions
+
+        for gw in remaining_gws if chips_available else []:
             meta = gw_meta[gw]
-            gw_info = meta
-            # Normal 616-player projections for BB/FH/WC
-            predictions = self._get_target_predictions(gw)
+            predictions = self._get_target_predictions(gw) if current_squad_ids else []
 
             for chip in chips_available:
-
-                chip_predictions = predictions
                 score_data = self._score_chip_for_gw(
-                    chip,
-                    gw,
-                    meta,
-                    chip_predictions,
-                    gw_info,
-                    current_squad_ids,
-                    bank,
+                    chip, gw, meta, predictions, current_squad_ids, bank,
+                    selling_prices, free_hit_used_gws,
                 )
-
                 chip_scores[chip].append(score_data)
 
         # ------------------------------------------------------------
@@ -824,12 +787,12 @@ class SeasonChipPlanner:
 
             best = max(
                 valid_scores,
-                key=lambda x: x["score"]
+                key=self._chip_rank
             )
 
             top_3 = sorted(
                 valid_scores,
-                key=lambda x: x["score"],
+                key=self._chip_rank,
                 reverse=True
             )[:3]
 
@@ -852,6 +815,7 @@ class SeasonChipPlanner:
             gw_meta,
         )
 
+        any_scores = any(info["score_available"] for info in best_gws.values())
         return {
             "from_gw": self.next_gw,
             "to_gw": max_gw,
@@ -864,35 +828,15 @@ class SeasonChipPlanner:
             "squad_data_available": bool(
                 current_squad_ids
             ),
-            "score_status": "available",
-            "score_status_reason": None,
+            "score_status": "available" if any_scores else "unavailable",
+            "score_status_reason": (
+                None if any_scores or not chips_available
+                else "No chip scores are available. Import a team to analyze your squad."
+                if not current_squad_ids
+                else "The analysis could not score any gameweeks from the available data."
+            ),
         }
 
-
-    def _project_squad_over_gws(self, player_ids, start_gw, num_gws=4):
-        total = 0.0
-    
-        for check_gw in range(start_gw, min(start_gw + num_gws, 39)):
-            predictions = self._get_target_predictions(check_gw)
-    
-            pred_map = {
-                p["player_id"]: p
-                for p in predictions
-                if p.get("player_id") is not None
-            }
-    
-            players = [
-                pred_map[pid]
-                for pid in player_ids
-                if pid in pred_map
-            ]
-    
-            # Reuse legal XI selection.
-            _, xi_xpts = self._select_best_xi(players)
-    
-            total += xi_xpts
-    
-        return total
 
     # ------------------------------------------------------------------
     # Individual chip scoring
@@ -904,9 +848,10 @@ class SeasonChipPlanner:
         gw,
         meta,
         predictions,
-        gw_info,
         current_squad_ids,
         bank,
+        selling_prices=None,
+        free_hit_used_gws=(),
     ):
         """Score one chip for one GW."""
 
@@ -914,12 +859,18 @@ class SeasonChipPlanner:
         reason = ""
         details = {}
 
-        if chip == "BB":
+        if gw == 1 and chip in ("FH", "WC"):
+            score, reason, details = self._unavailable("Unavailable before the GW1 deadline", "GW1")
+        elif chip == "FH" and gw - 1 in free_hit_used_gws:
+            score, reason, details = self._unavailable(
+                f"Free Hit was used in GW{gw - 1}", "CONSECUTIVE_FREE_HITS",
+            )
+        elif chip == "BB":
             score, reason, details = self._score_bb(
                 gw,
                 meta,
                 predictions,
-                gw_info,
+                meta,
                 current_squad_ids,
             )
 
@@ -933,18 +884,12 @@ class SeasonChipPlanner:
 
         elif chip == "FH":
             score, reason, details = self._score_fh(
-                gw,
-                meta,
-                predictions,
-                current_squad_ids,
+                gw, meta, predictions, current_squad_ids, bank, selling_prices,
             )
 
         elif chip == "WC":
             score, reason, details = self._score_wc(
-                gw,
-                meta,
-                predictions,
-                current_squad_ids,
+                gw, meta, predictions, current_squad_ids, bank, selling_prices,
             )
 
         # ------------------------------------------------------------
@@ -1321,58 +1266,22 @@ class SeasonChipPlanner:
                 },
             )
 
-        # --------------------------------------------------------------
-        # 4. Sort by TC value
-        # --------------------------------------------------------------
-
-        scored_candidates.sort(
-            key=lambda item: item["tc_value"],
-            reverse=True,
-        )
-
+        scored_candidates.sort(key=lambda item: item["tc_value"], reverse=True)
         best = scored_candidates[0]
+        best_attacker = next((item for item in scored_candidates if item["is_attacker"]), None)
+        # Apply the existing close-call preference before rating the selected captain.
+        if (
+            best["is_defender"] and best_attacker
+            and best["tc_value"] - best_attacker["tc_value"] < 0.75
+        ):
+            best = best_attacker
 
         best_player = best["player"]
         captain_xpts = best["xpts"]
         fixture_count = best["fixtures"]
         best_tc_value = best["tc_value"]
-
-        # --------------------------------------------------------------
-        # 5. Second-best captain
-        # --------------------------------------------------------------
-
-        if len(scored_candidates) > 1:
-            second_best = scored_candidates[1]
-            second_tc_value = second_best["tc_value"]
-
-            captain_edge = max(
-                0.0,
-                best_tc_value - second_tc_value,
-            )
-        else:
-            second_best = None
-            second_tc_value = 0.0
-            captain_edge = 0.0
-
-        # --------------------------------------------------------------
-        # 6. Best attacking option
-        #
-        # This is the important protection against the Calafiori issue.
-        # --------------------------------------------------------------
-
-        attacking_candidates = [
-            item
-            for item in scored_candidates
-            if item["is_attacker"]
-        ]
-
-        best_attacker = None
-
-        if attacking_candidates:
-            best_attacker = max(
-                attacking_candidates,
-                key=lambda item: item["tc_value"],
-            )
+        runner_up = next((item for item in scored_candidates if item is not best), None)
+        captain_edge = max(0, best_tc_value - runner_up["tc_value"]) if runner_up else 0
 
         # --------------------------------------------------------------
         # 7. Minimum quality threshold
@@ -1489,61 +1398,6 @@ class SeasonChipPlanner:
 
         if weak_tc:
             score -= 10.0
-
-        # --------------------------------------------------------------
-        # 15. Defender protection
-        #
-        # Specific fix for the Calafiori problem.
-        #
-        # If a defender is technically first but an attacker is within
-        # 0.75 TC-value points, choose the attacker.
-        #
-        # We do NOT ban defenders.
-        # --------------------------------------------------------------
-
-        if (
-            best["is_defender"]
-            and best_attacker is not None
-        ):
-
-            attacker_gap = (
-                best["tc_value"]
-                - best_attacker["tc_value"]
-            )
-
-            if attacker_gap < 0.75:
-
-                best = best_attacker
-
-                best_player = best["player"]
-                captain_xpts = best["xpts"]
-                fixture_count = best["fixtures"]
-                best_tc_value = best["tc_value"]
-
-                # Recalculate the captain edge.
-                alternatives = [
-                    item
-                    for item in scored_candidates
-                    if item["player"].get("player_id")
-                    != best_player.get("player_id")
-                ]
-
-                if alternatives:
-                    alternatives.sort(
-                        key=lambda item: item["tc_value"],
-                        reverse=True,
-                    )
-
-                    second_best = alternatives[0]
-
-                    second_tc_value = (
-                        second_best["tc_value"]
-                    )
-
-                    captain_edge = max(
-                        0.0,
-                        best_tc_value - second_tc_value,
-                    )
 
         # --------------------------------------------------------------
         # 16. Final score bounds
@@ -1665,7 +1519,7 @@ class SeasonChipPlanner:
             details,
         )
 
-    def _select_best_xi(self, player_pool):
+    def _select_best_xi(self, player_pool, include_captain=False):
         """
         Select the highest-xPts legal FPL starting XI.
         Formation rules:
@@ -1711,13 +1565,8 @@ class SeasonChipPlanner:
                 return 0.0
 
         def team_id(player):
-            team = player.get("team")
-
-            if team is not None:
-                return team
-
             engine_player = player_lookup.get(player.get("player_id"), {})
-            return engine_player.get("team")
+            return engine_player.get("team") or player.get("team_id") or player.get("team")
 
         def add_best(players, count, used_team_counts):
             """
@@ -1854,6 +1703,8 @@ class SeasonChipPlanner:
                     xpts(player)
                     for player in xi
                 )
+                if include_captain:
+                    total += max(xpts(player) for player in xi)
                 if total > best_points:
                     best_points = total
                     best_xi = xi
@@ -1870,744 +1721,228 @@ class SeasonChipPlanner:
     # Free Hit
     # ------------------------------------------------------------------
 
-    def _score_fh(self, gw, meta, predictions, current_squad_ids):
-        """
-        Score Free Hit for a specific GW.
-        Core value:
-            optimal FH XI
-            -
-            current squad XI
-        FH receives its strongest strategic bonus in a BGW because the
-        temporary squad can replace blanking players for one GW.
-        DGW alone is NOT enough to make FH a great chip.
-        """
+    @staticmethod
+    def _unavailable(reason, code):
+        return None, reason, {"score_available": False, "reason_code": code}
 
+    def _affordable_chip_squad(self, predictions, current_squad_ids, bank, selling_prices):
+        """Find a legal 15-player squad, including the cost of its bench."""
+        from pulp import (
+            LpBinary, LpMaximize, LpProblem, LpVariable, PULP_CBC_CMD,
+            PulpSolverError, lpSum,
+        )
+
+        owned = set(current_squad_ids)
+        if len(owned) != SQUAD_SIZE:
+            return None
+        selling_prices = selling_prices or {}
+        players = {}
+        costs = {}
+        teams = {}
+        positions = {}
+        points = {}
+        for player in predictions:
+            pid = player.get("player_id")
+            raw = self.engine.players.get(pid, {})
+            team = raw.get("team") or player.get("team_id") or player.get("team")
+            position = raw.get("element_type") or player.get("position_id")
+            market = raw.get("now_cost")
+            if market is None and player.get("price") is not None:
+                market = round(player["price"] * 10)
+            if pid is None or team is None or position not in POSITION_LIMITS or not market:
+                continue
+            if pid not in owned and (raw.get("can_transact") is False or raw.get("removed_from_game")):
+                continue
+            players[pid] = player
+            teams[pid] = team
+            positions[pid] = position
+            selling_price = selling_prices.get(pid) if pid in owned else None
+            costs[pid] = round(selling_price * 10) if selling_price is not None else market
+            points[pid] = float(player.get("predicted_points") or 0)
+
+        if not owned.issubset(players):
+            return None
+
+        # Keeping a player costs the proceeds forgone by not selling them.
+        budget = round(bank * 10) + sum(costs[pid] for pid in owned)
+        # Include the current squad, strong starters and budget bench options.
+        candidates = set(owned)
+        for position in POSITION_LIMITS:
+            pool = [pid for pid in players if positions[pid] == position]
+            candidates.update(sorted(pool, key=lambda pid: (-points[pid], costs[pid]))[:25])
+            candidates.update(sorted(pool, key=lambda pid: (costs[pid], -points[pid]))[:15])
+        ids = sorted(candidates)
+
+        model = LpProblem("chip_squad", LpMaximize)
+        squad = LpVariable.dicts("owned", ids, cat=LpBinary)
+        xi = LpVariable.dicts("starts", ids, cat=LpBinary)
+        captain = LpVariable.dicts("captain", ids, cat=LpBinary)
+        model += lpSum(points[pid] * (xi[pid] + captain[pid]) for pid in ids)
+        model += lpSum(costs[pid] * squad[pid] for pid in ids) <= budget
+        model += lpSum(xi.values()) == STARTING_XI
+        model += lpSum(captain.values()) == 1
+        current_xi, _ = self._select_best_xi(
+            [players[pid] for pid in owned], include_captain=True,
+        )
+        starting_ids = {p["player_id"] for p in current_xi}
+        captain_id = max(starting_ids, key=points.get) if starting_ids else None
+        by_team = defaultdict(list)
+        for pid in ids:
+            squad[pid].setInitialValue(int(pid in owned))
+            xi[pid].setInitialValue(int(pid in starting_ids))
+            captain[pid].setInitialValue(int(pid == captain_id))
+            model += captain[pid] <= xi[pid]
+            model += xi[pid] <= squad[pid]
+            by_team[teams[pid]].append(squad[pid])
+        for members in by_team.values():
+            model += lpSum(members) <= MAX_PER_TEAM
+        for position, limits in POSITION_LIMITS.items():
+            group = [pid for pid in ids if positions[pid] == position]
+            model += lpSum(squad[pid] for pid in group) == limits["squad_min"]
+            model += lpSum(xi[pid] for pid in group) >= limits["play_min"]
+            model += lpSum(xi[pid] for pid in group) <= limits["play_max"]
+
+        # A feasible incumbent is usable even when the time limit is reached.
+        try:
+            model.solve(PULP_CBC_CMD(msg=False, warmStart=True, timeLimit=0.15, timeMode="cpu"))
+        except PulpSolverError:
+            return None
+        selected = [pid for pid in ids if squad[pid].value() == 1]
+        counts = Counter(positions[pid] for pid in selected)
+        if (
+            len(selected) != SQUAD_SIZE
+            or any(counts[pos] != limits["squad_min"] for pos, limits in POSITION_LIMITS.items())
+            or max(Counter(teams[pid] for pid in selected).values()) > MAX_PER_TEAM
+            or sum(costs[pid] for pid in selected) > budget
+        ):
+            return None
+
+        return selected, budget / 10, len(owned - selling_prices.keys())
+
+    def _score_fh(self, gw, meta, predictions, current_squad_ids, bank=0.0, selling_prices=None):
         if not current_squad_ids:
-            return (
-                None,
-                "Unavailable — no current squad",
-                {
-                    "score_available": False,
-                    "reason_code": "NO_SQUAD",
-                },
-            )
+            return self._unavailable("Unavailable — no current squad", "NO_SQUAD")
 
-        if not predictions:
-            return (
-                None,
-                "Unavailable — no target-GW predictions",
-                {
-                    "score_available": False,
-                    "reason_code": "NO_TARGET_PREDICTIONS",
-                },
-            )
+        pred_map = {p["player_id"]: p for p in predictions}
+        current_players = [pred_map[pid] for pid in current_squad_ids if pid in pred_map]
+        current_xi, current_xpts = self._select_best_xi(current_players, include_captain=True)
+        if not current_xi or len(current_players) != SQUAD_SIZE:
+            return self._unavailable("Unavailable — incomplete squad projections", "NO_SQUAD_PROJECTIONS")
 
-        pred_map = {
-            p["player_id"]: p
-            for p in predictions
-            if p.get("player_id") is not None
-        }
-
-        current_players = [
-            pred_map[pid]
-            for pid in current_squad_ids
-            if pid in pred_map
-        ]
-
-        if not current_players:
-            return (
-                None,
-                "Unavailable — current squad not in predictions",
-                {
-                    "score_available": False,
-                    "reason_code": "CURRENT_SQUAD_NOT_FOUND",
-                },
-            )
-
-        # ------------------------------------------------------------
-        # Current XI
-        # ------------------------------------------------------------
-
-        current_xi, current_xi_xpts = self._select_best_xi(
-            current_players
-        )
-
-        if not current_xi:
-            return (
-                None,
-                "Unavailable — could not build current XI",
-                {
-                    "score_available": False,
-                    "reason_code": "CURRENT_XI_FAILED",
-                },
-            )
-
-        # ------------------------------------------------------------
-        # Best FH XI
-        # ------------------------------------------------------------
-
-        fh_pool = [
-            p
-            for p in predictions
-            if float(
-                p.get("predicted_points", 0.0) or 0.0
-            ) > 0
-        ]
-
-        fh_xi, fh_xi_xpts = self._select_best_xi(
-            fh_pool
-        )
-
+        result = self._affordable_chip_squad(predictions, current_squad_ids, bank, selling_prices)
+        if result is None:
+            return self._unavailable("Unavailable — no affordable Free Hit squad found", "FH_SQUAD_FAILED")
+        ids, budget, unknown_prices = result
+        fh_xi, fh_xpts = self._select_best_xi([pred_map[pid] for pid in ids], include_captain=True)
         if not fh_xi:
-            return (
-                None,
-                "Unavailable — could not build FH XI",
-                {
-                    "score_available": False,
-                    "reason_code": "FH_XI_FAILED",
-                },
-            )
+            return self._unavailable("Unavailable — could not project a Free Hit XI", "FH_XI_FAILED")
 
-        fh_gain = max(
-            0.0,
-            fh_xi_xpts - current_xi_xpts,
-        )
-
-        # ------------------------------------------------------------
-        # Core expected-point gain
-        #
-        # 20 xPts is extremely large FH upside.
-        # ------------------------------------------------------------
-
-        score = round(min(100.0, max(0.0, fh_gain * 5.0)))
-        reasons = []
-        if fh_gain > 0:
-            reasons.append(f"+{fh_gain:.1f} xPts vs current XI")
-
-        # ------------------------------------------------------------
-        # BGW
-        # ------------------------------------------------------------
-
-        blanking = 0
-
-        for pid in current_squad_ids:
-
-            player = self.engine.players.get(pid)
-
-            if not player:
-                continue
-
-            team_id = player.get("team")
-
-            fixtures = get_player_fixtures(
-                team_id,
-                gw,
-                self.fixtures,
-            )
-
-            if not fixtures:
-                blanking += 1
-
-        details = {
-            "current_xi_xpts": round(current_xi_xpts, 2),
-            "fh_xi_xpts": round(fh_xi_xpts, 2),
-            "fh_gain_xpts": round(fh_gain, 2),
-            "blanking_players": blanking,
-            "current_xi": [
-                p["name"]
-                for p in current_xi
-            ],
-            "fh_xi": [
-                p["name"]
-                for p in fh_xi
-            ],
+        gain = max(0, fh_xpts - current_xpts)
+        return round(min(100, gain * 5)), (
+            f"+{gain:.1f} xPts vs current XI including captain"
+            + (" · budget estimated" if unknown_prices else "")
+        ), {
+            "fh_gain_xpts": round(gain, 2),
+            "current_xi_xpts": round(current_xpts, 2),
+            "fh_xi_xpts": round(fh_xpts, 2),
+            "current_xi": [p.get("name") for p in current_xi],
+            "fh_xi": [p.get("name") for p in fh_xi],
+            "estimated_budget": budget,
+            "unknown_selling_prices": unknown_prices,
+            "score_available": True,
         }
 
-        if meta.get("is_bgw"):
-
-            bgw_count = int(
-                meta.get("bgw_team_count", 0) or 0
-            )
-
-            # BGW is FH's primary strategic use.
-            score += min(
-                25.0,
-                bgw_count * 4.0,
-            )
-
-            reasons.append(
-                f"BGW: {bgw_count} teams missing"
-            )
-
-        # ------------------------------------------------------------
-        # DGW
-        #
-        # DGW gets only a small bonus.
-        # FH is not primarily a DGW chip.
-        # ------------------------------------------------------------
-
-        if meta.get("is_dgw"):
-
-            dgw_count = int(
-                meta.get("dgw_team_count", 0) or 0
-            )
-
-            reasons.append(
-                f"DGW opportunity ({dgw_count} teams)"
-            )
-
-        # ------------------------------------------------------------
-        # Final
-        # ------------------------------------------------------------
-
-        score = min(
-            100,
-            max(
-                0,
-                round(score),
-            ),
-        )
-
-        if not reasons:
-            reasons.append(
-                "Limited Free Hit upside this GW"
-            )
-
-        details["score_available"] = True
-
-        return (
-            score,
-            " · ".join(reasons),
-            details,
-        )
-
-    # ------------------------------------------------------------------
-    # Wildcard
-    # ------------------------------------------------------------------
-
-    def _get_horizon_predictions(self, start_gw, num_gws=4):
-        """
-        Build player projections across the full WC evaluation horizon.
-
-        Returns:
-            {
-                player_id: {
-                    "player": player,
-                    "xpts": total projected points
-                }
-            }
-        """
-        horizon = {}
-
-        for check_gw in range(
-            start_gw,
-            min(start_gw + num_gws, 39),
-        ):
-            predictions = self._get_target_predictions(check_gw)
-
-            for prediction in predictions:
-                pid = prediction.get("player_id")
-
-                if pid is None:
-                    continue
-
-                xpts = float(
-                    prediction.get(
-                        "predicted_points",
-                        0.0,
-                    )
-                    or 0.0
-                )
-
-                if pid not in horizon:
-                    horizon[pid] = {
-                        "player": prediction,
-                        "xpts": 0.0,
-                    }
-
-                horizon[pid]["xpts"] += max(xpts, 0.0)
-
-        return horizon
-
-    def _score_wc(self, gw, meta, predictions, current_squad_ids):
-        """
-        Score Wildcard based on actual projected XI improvement.
-        Compare:
-            best possible squad
-            vs
-            current squad
-        over the next four GWs.
-        Wildcard should therefore be driven primarily by actual xPts
-        improvement, not arbitrary fixture/DGW bonuses.
-        """
-
+    def _score_wc(self, gw, meta, predictions, current_squad_ids, bank=0.0, selling_prices=None):
         if not current_squad_ids:
-            return (
-                None,
-                "Unavailable — no current squad",
-                {
-                    "score_available": False,
-                    "reason_code": "NO_SQUAD",
-                },
-            )
+            return self._unavailable("Unavailable — no current squad", "NO_SQUAD")
 
-        if not predictions:
-            return (
-                None,
-                "Unavailable — no target-GW predictions",
-                {
-                    "score_available": False,
-                    "reason_code": "NO_TARGET_PREDICTIONS",
-                },
-            )
+        weeks = [predictions] + [
+            self._get_target_predictions(week) for week in range(gw + 1, min(gw + 4, 39))
+        ]
+        weekly = [{p["player_id"]: p for p in week} for week in weeks]
+        eligible = set.intersection(*(set(week) for week in weekly))
+        if not set(current_squad_ids).issubset(eligible):
+            return self._unavailable("Unavailable — incomplete squad projections", "NO_SQUAD_PROJECTIONS")
 
-        pred_map = {
-            p["player_id"]: p
-            for p in predictions
-            if p.get("player_id") is not None
+        # Shortlist a squad on aggregate projections, then score its best XI each week.
+        aggregate = [
+            dict(p, predicted_points=sum(float(week[pid].get("predicted_points") or 0) for week in weekly))
+            for pid, p in weekly[0].items() if pid in eligible
+        ]
+        result = self._affordable_chip_squad(aggregate, current_squad_ids, bank, selling_prices)
+        if result is None:
+            return self._unavailable("Unavailable — no affordable Wildcard squad found", "WC_SQUAD_FAILED")
+        ids, budget, unknown_prices = result
+
+        current_xpts = 0.0
+        wildcard_xpts = 0.0
+        for week in weekly:
+            current_xi, current_total = self._select_best_xi(
+                [week[pid] for pid in current_squad_ids], include_captain=True,
+            )
+            wildcard_xi, wildcard_total = self._select_best_xi(
+                [week[pid] for pid in ids], include_captain=True,
+            )
+            if not current_xi or not wildcard_xi:
+                return self._unavailable("Unavailable — could not project both XIs", "WC_XI_FAILED")
+            current_xpts += current_total
+            wildcard_xpts += wildcard_total
+
+        gain = max(0, wildcard_xpts - current_xpts)
+        horizon = len(weekly)
+        score = round(100 * (1 - math.exp(-gain / 45)))
+        return score, (
+            f"+{gain:.1f} xPts over {horizon} {'GW' if horizon == 1 else 'GWs'} including captains"
+            + (" · budget estimated" if unknown_prices else "")
+        ), {
+            "wildcard_gain_xpts": round(gain, 2),
+            "current_xpts_4gw": round(current_xpts, 2),
+            "wildcard_xpts_4gw": round(wildcard_xpts, 2),
+            "estimated_budget": budget,
+            "unknown_selling_prices": unknown_prices,
+            "score_available": True,
         }
 
-        current_players = [
-            pred_map[pid]
-            for pid in current_squad_ids
-            if pid in pred_map
-        ]
-
-        if not current_players:
-            return (
-                None,
-                "Unavailable — current squad predictions missing",
-                {
-                    "score_available": False,
-                    "reason_code": "CURRENT_SQUAD_NOT_FOUND",
-                },
-            )
-
-        # ------------------------------------------------------------
-        # Current squad projection
-        # ------------------------------------------------------------
-
-        current_xpts = self._project_squad_over_gws(
-            current_squad_ids,
-            gw,
-            num_gws=4,
+    @staticmethod
+    def _chip_rank(candidate):
+        gain = next(
+            (candidate[key] for key in ("fh_gain_xpts", "wildcard_gain_xpts", "bb_ev_xpts", "tc_ev_xpts")
+             if key in candidate),
+            0,
         )
+        return candidate["score"], gain, -candidate["gameweek"]
 
-        # ------------------------------------------------------------
-        # Build an approximate best WC squad.
-        #
-        # IMPORTANT:
-        # _select_best_xi() only selects an XI.
-        #
-        # Wildcard needs a 15-player squad.
-        #
-        # For scoring purposes we create the strongest legal-ish pool
-        # from the target predictions, then project those players over
-        # the four-week horizon.
-        # ------------------------------------------------------------
+    def _build_chip_sequence(self, best_gws, chips_available, gw_meta):
+        """Maximize combined chip scores with one chip per gameweek."""
+        weeks = sorted(gw_meta)
+        options = defaultdict(list)
+        for index, chip in enumerate(chips_available):
+            for candidate in best_gws.get(chip, {}).get("all_scores", []):
+                if (candidate["score"] or 0) > 0:
+                    options[candidate["gameweek"]].append((1 << index, chip, candidate))
 
-        horizon_predictions = self._get_horizon_predictions(gw, num_gws=4)
-        positive_predictions = [
-            {
-                **data["player"],
-                "_wc_horizon_xpts": data["xpts"],
-            }
-            for data in horizon_predictions.values()
-            if data["xpts"] > 0
-        ]
-
-        if len(positive_predictions) < 11:
-            return (
-                None,
-                "Unavailable — insufficient WC candidates",
-                {
-                    "score_available": False,
-                    "reason_code": "INSUFFICIENT_WC_CANDIDATES",
-                },
-            )
-
-        # ------------------------------------------------------------
-        # Build candidate list using the strongest target-GW players.
-        #
-        # Keep this bounded to avoid huge combinatorial searches.
-        # ------------------------------------------------------------
-
-        by_position = {
-            1: [],
-            2: [],
-            3: [],
-            4: [],
-        }
-
-        for player in positive_predictions:
-
-            position = player.get(
-                "position_id",
-                player.get("element_type"),
-            )
-
-            try:
-                position = int(position)
-            except (
-                TypeError,
-                ValueError,
-            ):
-                continue
-
-            if position in by_position:
-                by_position[position].append(player)
-
-        for position in by_position:
-            by_position[position].sort(
-                key=lambda p: float(
-                    p.get(
-                        "_wc_horizon_xpts",
-                        p.get("predicted_points", 0.0),
-                    )
-                    or 0.0
-                ),
-                reverse=True,
-            )
-
-        # FPL squad structure:
-        #
-        # 2 GK
-        # 5 DEF
-        # 5 MID
-        # 3 FWD
-        #
-        # We take a bounded candidate set and select the best XI
-        # after combining the positions.
-
-        wc_candidates = []
-
-        for position, count in (
-            (1, 2),
-            (2, 5),
-            (3, 5),
-            (4, 3),
-        ):
-
-            wc_candidates.extend(
-                by_position[position][:count]
-            )
-
-        # ------------------------------------------------------------
-        # Ensure we have enough players.
-        # ------------------------------------------------------------
-
-        if len(wc_candidates) < 15:
-
-            fallback = sorted(
-                positive_predictions,
-                key=lambda p: float(
-                    p.get(
-                        "predicted_points",
-                        0.0,
-                    )
-                    or 0.0
-                ),
-                reverse=True,
-            )
-
-            existing_ids = {
-                p.get("player_id")
-                for p in wc_candidates
-            }
-
-            for player in fallback:
-
-                pid = player.get("player_id")
-
-                if pid in existing_ids:
+        @lru_cache(maxsize=None)
+        def choose(index, used):
+            if index == len(weeks):
+                return (0, 0, 0), ()
+            best_rank, best_plan = choose(index + 1, used)
+            for bit, chip, candidate in options[weeks[index]]:
+                if bit & used:
                     continue
+                rank, plan = choose(index + 1, used | bit)
+                score, gain, timing = self._chip_rank(candidate)
+                new_rank = (rank[0] + score, rank[1] + gain, rank[2] + timing)
+                if new_rank > best_rank:
+                    best_rank, best_plan = new_rank, ((chip, candidate), *plan)
+            return best_rank, best_plan
 
-                wc_candidates.append(player)
-                existing_ids.add(pid)
-
-                if len(wc_candidates) >= 15:
-                    break
-
-        # ------------------------------------------------------------
-        # Project candidate WC squad.
-        # ------------------------------------------------------------
-
-        wc_player_ids = [
-            p["player_id"]
-            for p in wc_candidates
-            if p.get("player_id") is not None
-        ]
-
-        wildcard_xpts = self._project_squad_over_gws(
-            wc_player_ids,
-            gw,
-            num_gws=4,
-        )
-
-        wc_gain = max(
-            0.0,
-            wildcard_xpts - current_xpts,
-        )
-
-        # ------------------------------------------------------------
-        # Convert actual xPts gain to score.
-        #
-        # 0 gain     = 0
-        # 10 xPts    = 35
-        # 20 xPts    = 70
-        # 28+ xPts   = 100
-        #
-        # This prevents WC=100 simply because there are difficult
-        # fixtures in the current squad.
-        # ------------------------------------------------------------
-
-        score = 100.0 * (
-            1.0 - math.exp(
-                -wc_gain / 45.0
-            )
-        )
-
-        score = max(
-            0.0,
-            min(100.0, score)
-        )
-
-        reasons = []
-
-        if wc_gain > 0:
-
-            reasons.append(
-                f"+{wc_gain:.1f} xPts over 4 GWs"
-            )
-
-        # ------------------------------------------------------------
-        # Future DGW gives Wildcard some additional strategic value,
-        # but only as a modest modifier.
-        # ------------------------------------------------------------
-
-        future_dgw = []
-
-        for future_gw in range(
-            gw,
-            min(gw + 4, 39),
-        ):
-
-            dgw_teams = get_dgw_teams(
-                future_gw,
-                self.fixtures,
-            )
-
-            if len(dgw_teams) >= 4:
-
-                future_dgw.append(
-                    (
-                        future_gw,
-                        len(dgw_teams),
-                    )
-                )
-
-        if future_dgw:
-
-            target_dgw, dgw_count = future_dgw[0]
-
-            details = {
-                "current_xpts_4gw": round(
-                    current_xpts,
-                    2,
-                ),
-                "wildcard_xpts_4gw": round(
-                    wildcard_xpts,
-                    2,
-                ),
-                "wildcard_gain_xpts": round(
-                    wc_gain,
-                    2,
-                ),
-                "target_dgw": target_dgw,
-                "target_dgw_count": dgw_count,
+        return [
+            {
+                "chip": chip,
+                "gameweek": candidate["gameweek"],
+                "score": candidate["score"],
+                "reason": candidate["reason"],
+                "is_dgw": gw_meta[candidate["gameweek"]]["is_dgw"],
             }
-
-            # Small strategic bonus only.
-            score += min(
-                8.0,
-                max(
-                    0,
-                    dgw_count - 3,
-                ) * 2.0,
-            )
-
-            reasons.append(
-                f"GW{target_dgw} has {dgw_count}-team DGW ahead"
-            )
-
-        else:
-
-            details = {
-                "current_xpts_4gw": round(
-                    current_xpts,
-                    2,
-                ),
-                "wildcard_xpts_4gw": round(
-                    wildcard_xpts,
-                    2,
-                ),
-                "wildcard_gain_xpts": round(
-                    wc_gain,
-                    2,
-                ),
-            }
-
-        # ------------------------------------------------------------
-        # Fixture deterioration modifier.
-        #
-        # Keep this small because actual xPts gain is the primary signal.
-        # ------------------------------------------------------------
-
-        current_fixture_ease = (
-            self._lightweight_fixture_ease(
-                gw,
-                current_squad_ids,
-            )
-        )
-
-        details[
-            "current_fixture_ease"
-        ] = round(
-            current_fixture_ease,
-            3,
-        )
-
-        if current_fixture_ease < -0.6:
-
-            score += 5
-
-            reasons.append(
-                "Current squad faces a difficult fixture run"
-            )
-
-        # ------------------------------------------------------------
-        # Final score
-        # ------------------------------------------------------------
-
-        score = min(
-            100,
-            max(
-                0,
-                round(score),
-            ),
-        )
-
-        if score < 20:
-
-            reasons = [
-                "Current squad does not justify a Wildcard yet"
-            ]
-
-        details[
-            "recommendation_strength"
-        ] = (
-            "strong"
-            if score >= 70
-            else "consider"
-            if score >= 40
-            else "save"
-        )
-
-        details["score_available"] = True
-
-        return (
-            score,
-            " · ".join(reasons),
-            details,
-        )
-
-    # ------------------------------------------------------------------
-    # Recommended sequence
-    # ------------------------------------------------------------------
-
-    def _build_chip_sequence(
-        self,
-        best_gws,
-        chips_available,
-        gw_meta,
-    ):
-        """
-        Build recommended chip deployment sequence.
-
-        One chip per GW.
-        """
-
-        sequence = []
-        used_gws = set()
-
-        # ------------------------------------------------------------
-        # Only chips with valid scores
-        # ------------------------------------------------------------
-
-        valid_chips = [
-            chip
-            for chip in chips_available
-            if chip in best_gws
-            and best_gws[chip].get(
-                "best_score"
-            ) is not None
+            for chip, candidate in choose(0, 0)[1]
         ]
-
-        sorted_chips = sorted(
-            valid_chips,
-            key=lambda c: best_gws[c][
-                "best_score"
-            ],
-            reverse=True
-        )
-
-        for chip in sorted_chips:
-
-            analysis = best_gws[chip]
-
-            all_sorted = sorted(
-                [
-                    x
-                    for x in analysis[
-                        "all_scores"
-                    ]
-                    if x.get("score") is not None
-                ],
-                key=lambda x: x["score"],
-                reverse=True
-            )
-
-            for candidate in all_sorted:
-
-                gw = candidate[
-                    "gameweek"
-                ]
-
-                if (
-                    gw not in used_gws
-                    and candidate["score"] > 0
-                ):
-
-                    sequence.append({
-                        "chip": chip,
-                        "gameweek": gw,
-                        "score": candidate["score"],
-                        "reason": candidate["reason"],
-                        "is_dgw": gw_meta.get(
-                            gw,
-                            {}
-                        ).get(
-                            "is_dgw",
-                            False
-                        ),
-                    })
-
-                    used_gws.add(gw)
-
-                    break
-
-        sequence.sort(
-            key=lambda x: x["gameweek"]
-        )
-
-        return sequence

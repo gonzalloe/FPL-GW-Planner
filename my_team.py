@@ -797,6 +797,18 @@ def player_transfer_prices(team_data, pick, market_price):
     }
 
 
+def squad_selling_prices(team_data):
+    """Return known selling prices in millions for the imported squad."""
+    market_prices = team_data.get("market_prices", {})
+    prices = {}
+    for pick in team_data.get("picks", []):
+        pid = pick.get("element")
+        selling_price = player_transfer_prices(team_data, pick, market_prices.get(pid))["selling_price"]
+        if pid is not None and selling_price is not None:
+            prices[pid] = selling_price
+    return prices
+
+
 def enrich_my_team(team_data: dict, player_map: dict, predictions: list) -> dict:
     """
     Enrich the team data with player details and predictions.

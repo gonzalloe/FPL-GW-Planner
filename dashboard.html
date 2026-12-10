@@ -1298,7 +1298,7 @@ table tr:hover { background:var(--surface2); }
 <!-- Chip Strategy (Season-Wide) -->
 <div class="page" id="page-chips">
   <h2>🎯 Chip Strategy — Season Planner</h2>
-  <p style="color:var(--text3);font-size:13px;margin-bottom:16px;">Analyzes ALL remaining gameweeks to find the best time to use each chip. Considers DGWs, BGWs, fixture swings, and your squad.</p>
+  <p style="color:var(--text3);font-size:13px;margin-bottom:16px;">Compares the remaining gameweeks in this half using your squad and projected points.</p>
 
   <!-- Current GW analysis -->
   <div id="chip-gw-info" class="card" style="margin-bottom:20px;"></div>
@@ -1308,7 +1308,7 @@ table tr:hover { background:var(--surface2); }
     <div class="card-header"><h3>📅 Recommended Chip Schedule</h3>
       <button class="btn btn-primary" onclick="loadSeasonChips()" id="chip-season-btn" style="font-size:12px;padding:6px 14px;">Analyze Season</button>
     </div>
-    <div id="chip-sequence"><p style="color:var(--text3);font-size:13px;">Click "Analyze Season" to scan all remaining GWs for optimal chip deployment.</p></div>
+    <div id="chip-sequence"><p style="color:var(--text3);font-size:13px;">Analyze the remaining gameweeks in this half to get a chip schedule.</p></div>
   </div>
 
   <!-- Per-chip analysis cards -->
@@ -1319,6 +1319,7 @@ table tr:hover { background:var(--surface2); }
     <div class="card-header">
       <h3>🗓 Chip Score Heatmap</h3>
     </div>
+    <p style="color:var(--text3);font-size:12px;margin-bottom:8px;">Scores rate projected chip value on a 0–100 scale. A dash means the chip cannot be played or scored that week.</p>
     <div id="chip-heatmap" style="overflow-x:auto;"></div>
   </div>
 
@@ -3001,7 +3002,7 @@ function render() {
   try { renderPitch(squad); } catch(e) { console.error('renderPitch:', e); }
   try { renderChipMini(chips); } catch(e) { console.error('renderChipMini:', e); }
   try { renderSquadTables(squad); } catch(e) { console.error('renderSquadTables:', e); }
-  try { renderChipPage(chips, gwInfo); } catch(e) { console.error('renderChipPage:', e); }
+  try { renderChipPage(gwInfo); } catch(e) { console.error('renderChipPage:', e); }
   try { renderPlayersPage(ALL_PREDICTIONS, gwInfo); } catch(e) { console.error('renderPlayersPage:', e); }
 
   // Free user experience: blur pitch + overlay lock on Overview
@@ -3402,53 +3403,62 @@ function confBar(val) {
 }
 
 // ── Chip Strategy Page ──
-function renderChipPage(chips, gwInfo) {
-  const dgwCount = Object.keys(gwInfo.dgw_teams || {}).length;
-  const currentGw = Number(gwInfo.gameweek);
-  const currentGwScores = {};
-  ['BB', 'TC', 'FH', 'WC'].forEach(chip => {
-    const scores = chips?.[chip]?.all_scores || [];
-    const current = scores.find(
-      s => Number(s.gameweek) === currentGw
-    );
-    if (current && Number.isFinite(Number(current.score))) {
-      currentGwScores[chip] = Number(current.score);
-    }
-  });
-  const bestCurrentChip = Object.entries(currentGwScores)
-    .sort((a, b) => b[1] - a[1])[0] || null;
-  document.getElementById('chip-gw-info').innerHTML = `
-    <h3 style="margin-bottom:8px;">Current GW${gwInfo.gameweek} Summary</h3>
-    <div style="display:flex;gap:20px;flex-wrap:wrap;">
-      <div><span style="color:var(--text3);font-size:12px;">Gameweek</span><br><strong style="font-size:20px;">${gwInfo.gameweek}</strong></div>
-      <div><span style="color:var(--text3);font-size:12px;">Fixtures</span><br><strong style="font-size:20px;">${gwInfo.total_fixtures}</strong></div>
-      <div><span style="color:var(--text3);font-size:12px;">Type</span><br><strong style="font-size:20px;color:${gwInfo.is_dgw ? 'var(--dgw)' : 'var(--text2)'};">${gwInfo.is_dgw ? 'DOUBLE GW' : 'Standard'}</strong></div>
-      <div><span style="color:var(--text3);font-size:12px;">DGW Teams</span><br><strong style="font-size:20px;color:var(--dgw);">${dgwCount}</strong></div>
-      <div><span style="color:var(--text3);font-size:12px;">Best Chip (this GW)</span><br><strong style="font-size:20px;color:var(--accent);">${bestCurrentChip ? bestCurrentChip[0] + ' (' + Math.round(bestCurrentChip[1]) + '/100)' : 'SAVE'}</strong></div>
-    </div>
-    <p style="margin-top:12px;font-size:12px;color:var(--text3);">Current GW recommendation. Click "Analyze Season" to evaluate chip timing across all remaining GWs.</p>
-  `;
+function renderChipSummary(gwInfo = {}, season = null) {
+  const gw = season?.from_gw ?? gwInfo.gameweek ?? '—';
+  const meta = season?.gw_metadata?.[gw] ?? gwInfo;
+  const dgwCount = meta.dgw_team_count ?? Object.keys(meta.dgw_teams || {}).length;
+  const sequence = season?.recommended_sequence || [];
+  const current = sequence.find(pick => pick.gameweek === gw);
+  const future = sequence.find(pick => pick.gameweek > gw);
+  const hasCurrentScore = Object.values(season?.chip_analysis || {}).some(info =>
+    (info.all_scores || []).some(row => row.gameweek === gw && Number.isFinite(row.score))
+  );
+  let recommendation = 'Pending analysis';
+  let reason = 'Analyze Season to compare chip timing across the remaining gameweeks in this half.';
+  if (current) {
+    recommendation = current.chip + ' (' + current.score + '/100)';
+    reason = current.reason;
+  } else if (season?.all_used) {
+    recommendation = 'No chips left';
+    reason = 'All chips for this half have been used.';
+  } else if (future || hasCurrentScore) {
+    recommendation = 'SAVE';
+    reason = future ? future.chip + ' is scheduled for GW' + future.gameweek + '.' :
+      'The analysis found no positive chip score for this gameweek.';
+  } else if (season) {
+    recommendation = 'Unavailable';
+    reason = season.score_status_reason || 'No chip scores are available for this gameweek.';
+  }
+  const type = meta.is_dgw ? 'DOUBLE GW' : meta.is_bgw ? 'BLANK GW' :
+    meta.total_fixtures == null ? '—' : 'Standard';
 
-  // Show current GW chip cards as default (will be replaced by season analysis)
-  const recs = chips.recommendations || [];
-  let html = '';
-  recs.forEach(rec => {
-    const scoreColor = rec.score >= 70 ? 'var(--accent)' : rec.score >= 40 ? 'var(--orange)' : 'var(--text3)';
-    const ringBg = rec.score >= 70 ? 'var(--accent-dim)' : rec.score >= 40 ? 'var(--orange-dim)' : 'var(--surface3)';
-    html += `<div class="chip-card ${rec.score >= 70 ? 'recommended' : ''}">
-      <div class="chip-score"><div class="chip-score-ring" style="background:${ringBg};color:${scoreColor};">${rec.score}</div></div>
-      <div class="chip-code">${rec.code}</div>
-      <div class="chip-name">${rec.name} (GW${gwInfo.gameweek})</div>
-      <ul class="reasons">${rec.reasons.map(r => '<li>' + r + '</li>').join('')}</ul>
-    </div>`;
-  });
-  document.getElementById('chip-cards').innerHTML = html;
+  document.getElementById('chip-gw-info').innerHTML = `
+    <h3 style="margin-bottom:8px;">Current GW${gw} Summary</h3>
+    <div style="display:flex;gap:20px;flex-wrap:wrap;">
+      <div><span style="color:var(--text3);font-size:12px;">Gameweek</span><br><strong style="font-size:20px;">${gw}</strong></div>
+      <div><span style="color:var(--text3);font-size:12px;">Fixtures</span><br><strong style="font-size:20px;">${meta.total_fixtures ?? '—'}</strong></div>
+      <div><span style="color:var(--text3);font-size:12px;">Type</span><br><strong style="font-size:20px;color:${meta.is_dgw ? 'var(--dgw)' : 'var(--text2)'};">${type}</strong></div>
+      <div><span style="color:var(--text3);font-size:12px;">DGW Teams</span><br><strong style="font-size:20px;color:var(--dgw);">${dgwCount}</strong></div>
+      <div><span style="color:var(--text3);font-size:12px;">Best Chip (this GW)</span><br><strong style="font-size:20px;color:var(--accent);">${escapeHtml(recommendation)}</strong></div>
+    </div>
+    <p style="margin-top:12px;font-size:12px;color:var(--text3);">${escapeHtml(reason)}</p>
+  `;
+}
+
+function renderChipPage(gwInfo) {
+  if (SEASON_CHIPS_DATA && Number(gwInfo.gameweek) > SEASON_CHIPS_DATA.from_gw) {
+    SEASON_CHIPS_DATA = null;
+    document.getElementById('chip-cards').innerHTML = '';
+    document.getElementById('chip-sequence').textContent = 'Run the analysis for the new gameweek.';
+    document.getElementById('chip-heatmap-card').style.display = 'none';
+  }
+  renderChipSummary(gwInfo, SEASON_CHIPS_DATA);
 
   document.getElementById('chip-guide').innerHTML = `
-    <p><strong style="color:var(--dgw);">Bench Boost (BB):</strong> Best in a DGW when all 15 players are nailed starters. Combine with WC the week before.</p>
-    <p style="margin-top:8px;"><strong style="color:var(--gold);">Triple Captain (TC):</strong> Best on a DGW premium with 2 easy fixtures and great form.</p>
-    <p style="margin-top:8px;"><strong style="color:var(--blue);">Free Hit (FH):</strong> Best for BGWs where many players blank, or one-off DGW exposure.</p>
-    <p style="margin-top:8px;"><strong style="color:var(--purple);">Wildcard (WC):</strong> Use 1 GW before a big DGW to build optimal squad, then BB next week.</p>
+    <p><strong style="color:var(--dgw);">Bench Boost (BB):</strong> Based on the projected points from your four bench players.</p>
+    <p style="margin-top:8px;"><strong style="color:var(--gold);">Triple Captain (TC):</strong> Based on the extra copy of your captain’s projected points, with adjustments for fixture count and captain quality.</p>
+    <p style="margin-top:8px;"><strong style="color:var(--blue);">Free Hit (FH):</strong> Compares an affordable temporary squad’s best XI, including captain, with your current squad for one gameweek.</p>
+    <p style="margin-top:8px;"><strong style="color:var(--purple);">Wildcard (WC):</strong> Compares an affordable rebuilt squad with your current squad over up to four gameweeks.</p>
   `;
 }
 
@@ -5454,6 +5464,7 @@ let SEASON_CHIPS_DATA = null;
 async function loadSeasonChips() {
   const btn = document.getElementById('chip-season-btn');
   const seqDiv = document.getElementById('chip-sequence');
+  const gwInfo = window._gwInfoData;
 
   // Prevent duplicate / spam requests
   if (SEASON_CHIPS_LOADING) {
@@ -5468,19 +5479,11 @@ async function loadSeasonChips() {
       (SEASON_CHIPS_COOLDOWN_UNTIL - now) / 1000
     );
 
-    if (seqDiv) {
+    if (seqDiv && !SEASON_CHIPS_DATA) {
       seqDiv.innerHTML =
         `<p style="color:var(--text3);">Please wait ${remaining}s before running the chip analysis again.</p>`;
     }
 
-    return;
-  }
-
-  // If we already have a successful result for this page session,
-  // don't recompute it unless the user explicitly refreshes the page.
-  if (SEASON_CHIPS_DATA) {
-    console.log('[CHIP] Using existing analysis result.');
-    renderSeasonChips(SEASON_CHIPS_DATA);
     return;
   }
 
@@ -5505,21 +5508,14 @@ async function loadSeasonChips() {
 
     const data = await r.json();
 
-    if (data.error) {
-      if (seqDiv) {
-        seqDiv.innerHTML =
-          '<p style="color:var(--red);">Error: ' +
-          data.error +
-          '</p>';
-      }
-      return;
-    }
+    if (!r.ok || data.error) throw new Error(data.error || 'HTTP ' + r.status);
 
     // Cache successful result in browser memory.
     SEASON_CHIPS_DATA = data;
 
     // Preseason: squad data is not available yet.
     if (data.preseason && data.score_status === 'unavailable') {
+      renderChipSummary(gwInfo, data);
       if (seqDiv) {
         seqDiv.innerHTML = `
           <div class="chip-preseason-message">
@@ -5574,13 +5570,13 @@ async function loadSeasonChips() {
 
 function renderSeasonChips(data) {
   if (data.preseason && data.score_status === 'unavailable') { return; }
+  renderChipSummary(window._gwInfoData, data);
   const seq = data.recommended_sequence || [];
   const analysis = data.chip_analysis || {};
   const userAvailable = data.user_chips_available || [];
   const userUsed = data.user_chips_used || [];
   const allUsed = data.all_used || false;
   const currentHalf = data.current_half || 2;
-  const halfCutoff = data.half_cutoff || 20;
 
   // Show chip status bar — only for CURRENT half
   const halfLabel = currentHalf === 1 ? '1st Half (GW1-19)' : '2nd Half (GW20-38)';
@@ -5596,14 +5592,7 @@ function renderSeasonChips(data) {
     } else if (usedEntry) {
       statusHtml += `<div style="padding:6px 14px;border-radius:var(--radius-sm);background:var(--surface3);border:1px solid var(--border);font-size:12px;opacity:0.6;"><strong style="color:var(--text3);">${chip}</strong> <span style="color:var(--text3);">Used GW${usedEntry.gw}</span></div>`;
     } else {
-      // CHIP_FALLBACK_FIXED_v2: not in available list AND no half-matched used entry.
-      // Check any-half used records first; only show Available if truly no record exists.
-      const fallbackUsed = userUsed.find(u => u.code === chip);
-      if (fallbackUsed) {
-        statusHtml += `<div style="padding:6px 14px;border-radius:var(--radius-sm);background:var(--surface3);border:1px solid var(--border);font-size:12px;opacity:0.6;"><strong style="color:var(--text3);">${chip}</strong> <span style="color:var(--text3);">Used GW${fallbackUsed.gw}</span></div>`;
-      } else {
-        statusHtml += `<div style="padding:6px 14px;border-radius:var(--radius-sm);background:var(--accent-dim);border:1px solid var(--accent);font-size:12px;"><strong style="color:var(--accent);">${chip}</strong> <span style="color:var(--text2);">Available</span></div>`;
-      }
+      statusHtml += `<div style="padding:6px 14px;border-radius:var(--radius-sm);background:var(--surface3);border:1px solid var(--border);font-size:12px;color:var(--text3);"><strong>${chip}</strong> Unavailable</div>`;
     }
   });
   statusHtml += '</div>';
@@ -5617,7 +5606,7 @@ function renderSeasonChips(data) {
   }
 
   if (allUsed) {
-    statusHtml += '<div style="background:var(--orange-dim);border:1px solid var(--orange);border-radius:var(--radius-sm);padding:12px;margin-bottom:16px;font-size:13px;color:var(--orange);">All chips have been used this season. Below shows what WOULD have been optimal — useful for future seasons.</div>';
+    statusHtml += '<div style="background:var(--orange-dim);border:1px solid var(--orange);border-radius:var(--radius-sm);padding:12px;margin-bottom:16px;font-size:13px;color:var(--orange);">All chips for this half have been used.</div>';
   }
 
   // Recommended sequence timeline
@@ -5628,7 +5617,7 @@ function renderSeasonChips(data) {
       <div class="chip-tl-gw">GW${s.gameweek} ${s.is_dgw ? '<span class="dgw-badge" style="font-size:8px;">DGW</span>' : ''}</div>
       <div class="chip-tl-code" style="color:${sc};">${s.chip}</div>
       <div class="chip-tl-score" style="color:${sc};">${s.score}/100</div>
-      <div class="chip-tl-reason">${s.reason}</div>
+      <div class="chip-tl-reason">${escapeHtml(s.reason)}</div>
     </div>`;
     if (i < seq.length - 1) seqHtml += '<div class="chip-tl-connector">\u2192</div>';
   });
@@ -5643,13 +5632,13 @@ function renderSeasonChips(data) {
     const ringBg = bs >= 70 ? 'var(--accent-dim)' : bs >= 40 ? 'var(--orange-dim)' : 'var(--surface3)';
     cardsHtml += `<div class="chip-card ${bs >= 70 ? 'recommended' : ''}">
       ${bs >= 70 ? '<div class="rec-label">\u2605 BEST GW</div>' : ''}
-      <div class="chip-score"><div class="chip-score-ring" style="background:${ringBg};color:${sc};">${bs}</div></div>
+      <div class="chip-score"><div class="chip-score-ring" style="background:${ringBg};color:${sc};">${bs ?? '—'}</div></div>
       <div class="chip-code">${chip}</div>
-      <div class="chip-name">Best: GW${info.best_gw}</div>
-      <p style="font-size:12px;color:var(--text2);margin-top:4px;">${info.best_reason}</p>`;
+      <div class="chip-name">${info.best_gw == null ? 'Score unavailable' : 'Best: GW' + info.best_gw}</div>
+      <p style="font-size:12px;color:var(--text2);margin-top:4px;">${escapeHtml(info.best_reason)}</p>`;
     if (info.top_3?.length > 1) {
       cardsHtml += '<div style="margin-top:8px;font-size:11px;color:var(--text3);">Alternatives:</div><ul style="font-size:11px;color:var(--text2);margin:4px 0;padding-left:16px;">';
-      info.top_3.slice(1).forEach(alt => { cardsHtml += '<li>GW' + alt.gameweek + ': ' + alt.score + '/100 \u2014 ' + alt.reason + '</li>'; });
+      info.top_3.slice(1).forEach(alt => { cardsHtml += '<li>GW' + alt.gameweek + ': ' + alt.score + '/100 \u2014 ' + escapeHtml(alt.reason) + '</li>'; });
       cardsHtml += '</ul>';
     }
     cardsHtml += '</div>';
@@ -5657,11 +5646,12 @@ function renderSeasonChips(data) {
   document.getElementById('chip-cards').innerHTML = cardsHtml;
 
   // Heatmap
+  const hmCard = document.getElementById('chip-heatmap-card');
+  if (hmCard) hmCard.style.display = 'none';
   const chips = Object.keys(analysis);
   if (chips.length) {
     const allScores = analysis[chips[0]]?.all_scores || [];
     if (allScores.length) {
-      const hmCard = document.getElementById('chip-heatmap-card');
       if (hmCard) hmCard.style.display = '';
       let html = '<table class="chip-heatmap-table"><thead><tr><th>Chip</th>';
       allScores.forEach(s => { html += '<th>GW' + s.gameweek + (s.is_dgw ? '*' : '') + '</th>'; });
@@ -5675,7 +5665,7 @@ function renderSeasonChips(data) {
           else if (s.score >= 50) { bg = 'rgba(255,167,38,.22)'; cl = 'var(--orange)'; }
           else if (s.score >= 30) { bg = 'rgba(255,167,38,.10)'; cl = 'var(--text2)';  }
           else                    { bg = 'var(--surface2)';      cl = 'var(--text2)';  }
-          html += '<td><span class="chip-heat-cell" style="background:' + bg + ';color:' + cl + ';" title="GW' + s.gameweek + ': ' + s.reason + '">' + s.score + '</span></td>';
+          html += '<td><span class="chip-heat-cell" style="background:' + bg + ';color:' + cl + ';" title="GW' + s.gameweek + ': ' + escapeHtml(s.reason) + '">' + (s.score ?? '—') + '</span></td>';
         });
         html += '</tr>';
       });

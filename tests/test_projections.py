@@ -55,3 +55,105 @@ class ProjectionTests(unittest.TestCase):
         p=player(status='i');baseline=engine(p).predict_player(1,9)
         self.assertEqual(baseline['neutral_xpts'],0)
         self.assertEqual(self.planner([baseline])._get_target_predictions(10)[0]['predicted_points'],0)
+
+
+class ChipStrategyTests(unittest.TestCase):
+    def setUp(self):
+        bootstrap, teams, players, predictions, fixtures, _ = context()
+        self.owned = list(range(1, 16))
+        self.selling_prices = dict.fromkeys(self.owned, 5.0)
+        self.predictions = predictions[:15]
+        self.upgrade = dict(predictions[16], predicted_points=8.0, price=5.2)
+        players[self.upgrade["player_id"]]["now_cost"] = 52
+        self.planner = SeasonChipPlanner(
+            bootstrap=bootstrap, fixtures=fixtures, players=players, teams=teams, next_gw=15,
+        )
+        self.meta = {"is_dgw": False, "is_bgw": False, "total_fixtures": 10}
+
+    def test_free_hit_pays_for_bench_and_uses_selling_prices(self):
+        pool = self.predictions + [self.upgrade]
+        prices = self.selling_prices.copy()
+        prices[3] = 4.9
+        low_bank = self.planner._score_fh(15, self.meta, pool, self.owned, 0.1, prices)
+        self.assertEqual(low_bank[0], 0)
+        high_bank = self.planner._score_fh(15, self.meta, pool, self.owned, 0.2, prices)
+        self.assertEqual(high_bank[0], 50)
+        self.assertEqual(high_bank[2]["fh_gain_xpts"], 10.0)
+        self.assertEqual(high_bank[2]["current_xi_xpts"], 36.0)
+        self.assertEqual(high_bank[2]["fh_xi_xpts"], 46.0)
+        self.assertEqual(high_bank[2]["unknown_selling_prices"], 0)
+
+    def test_free_hit_blank_bonus_cannot_create_upside(self):
+        meta = dict(self.meta, is_bgw=True, bgw_team_count=4)
+        score, reason, details = self.planner._score_fh(15, meta, self.predictions, self.owned)
+        self.assertEqual(score, 0)
+        self.assertEqual(details["unknown_selling_prices"], 15)
+        self.assertIn("budget estimated", reason)
+
+    def test_free_hit_applies_club_limit_to_15_player_squad(self):
+        pool = self.predictions + [self.upgrade]
+        lookup = self.planner.engine.players
+        for pid in (1, 8, 13):
+            lookup[pid]["team"] = 20
+        lookup[self.upgrade["player_id"]]["team"] = 20
+        score, _, details = self.planner._score_fh(15, self.meta, pool, self.owned, 1)
+        self.assertEqual(score, 0)
+        self.assertEqual(details["fh_gain_xpts"], 0)
+
+    def test_wildcard_uses_same_budget_and_actual_horizon(self):
+        pool = self.predictions + [self.upgrade]
+        with patch.object(self.planner, "_get_target_predictions", return_value=pool):
+            score, reason, details = self.planner._score_wc(
+                37, self.meta, pool, self.owned, 0.2, self.selling_prices,
+            )
+        self.assertEqual(score, 36)
+        self.assertEqual(details["wildcard_gain_xpts"], 20.0)
+        self.assertIn("over 2 GWs", reason)
+
+    def test_triple_captain_score_uses_final_captain_after_close_call(self):
+        players = [
+            dict(self.predictions[2], name="Defender", predicted_points=8.0, num_fixtures=2),
+            dict(self.predictions[12], name="Forward", predicted_points=7.5, num_fixtures=1),
+        ]
+        score, reason, details = self.planner._score_tc(
+            15, self.meta, players, [p["player_id"] for p in players],
+        )
+        self.assertEqual(details["best_captain"], "Forward")
+        self.assertEqual(details["tc_ev_xpts"], 7.5)
+        self.assertEqual(score, 69)
+        self.assertIn("single fixture", reason)
+
+    def test_free_hit_unavailable_in_gw20_if_used_in_gw19(self):
+        row = self.planner._score_chip_for_gw("FH", 20, self.meta, [], self.owned, 0, {}, {19})
+        self.assertIsNone(row["score"])
+        self.assertEqual(row["reason_code"], "CONSECUTIVE_FREE_HITS")
+
+    def test_available_free_hit_at_54_is_scheduled_for_gw15(self):
+        weeks = dict.fromkeys(range(15, 20), self.meta)
+        scores = [
+            {"gameweek": gw, "score": score, "reason": "Projected gain"}
+            for gw, score in zip(weeks, (54, 38, 40, 45, 41))
+        ]
+        schedule = self.planner._build_chip_sequence({"FH": {"all_scores": scores}}, ["FH"], weeks)
+        self.assertEqual([(row["gameweek"], row["chip"]) for row in schedule], [(15, "FH")])
+
+    def test_chip_schedule_compares_conflicting_weeks_together(self):
+        weeks = dict.fromkeys((15, 16), self.meta)
+        scores = {
+            chip: {"all_scores": [
+                {"gameweek": gw, "score": score, "reason": "Projected gain"}
+                for gw, score in zip(weeks, values)
+            ]}
+            for chip, values in (("FH", (90, 88)), ("TC", (89, 0)))
+        }
+        schedule = self.planner._build_chip_sequence(scores, list(scores), weeks)
+        self.assertEqual([(row["gameweek"], row["chip"]) for row in schedule], [(15, "TC"), (16, "FH")])
+
+    def test_equal_display_scores_use_projected_gains(self):
+        weeks = dict.fromkeys((15, 16), self.meta)
+        scores = [
+            {"gameweek": gw, "score": 100, "fh_gain_xpts": gain, "reason": "Projected gain"}
+            for gw, gain in zip(weeks, (21, 24))
+        ]
+        schedule = self.planner._build_chip_sequence({"FH": {"all_scores": scores}}, ["FH"], weeks)
+        self.assertEqual(schedule[0]["gameweek"], 16)

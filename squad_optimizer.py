@@ -324,10 +324,21 @@ class ChipAdvisor:
         self.gw_info = gw_info
         self.engine = engine
 
-    def analyze(self, current_squad_ids: list[int] | None = None,chips_available: list[str] | None = None) -> dict:
+    def analyze(
+        self,
+        current_squad_ids: list[int] | None = None,
+        chips_available: list[str] | None = None,
+        *,
+        team_data: dict | None = None,
+    ) -> dict:
         """Score the current GW using SeasonChipPlanner."""
 
         from chip_planner import SeasonChipPlanner
+        from my_team import squad_selling_prices
+
+        team_data = team_data or {}
+        bank = team_data.get("gw_summary", {}).get("bank", 0.0)
+        selling_prices = squad_selling_prices(team_data)
 
         if chips_available is None:
             chips_available = [
@@ -437,6 +448,11 @@ class ChipAdvisor:
                     self.predictions,
                     self.gw_info,
                     current_squad_ids,
+                )
+
+            elif code in ("FH", "WC"):
+                score, reason, details = score_fn(
+                    gw, meta, self.predictions, current_squad_ids, bank, selling_prices,
                 )
 
             else:

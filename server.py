@@ -183,7 +183,10 @@ def cached_response(ttl_seconds: int = 60, key_prefix: str = ""):
         @wraps(f)
         def wrapper(*args, **kwargs):
             # Build cache key from endpoint + query string
-            identity = getattr(request, "_plan_user", {}).get("email", "public")
+            user = getattr(request, "_plan_user", {})
+            identity = user.get("email", "public")
+            if key_prefix == "season-chips":
+                identity = (identity, user.get("team_id"))
             cache_key = f"{key_prefix or f.__name__}:{identity}:{request.full_path}"
             now = time.time()
             with _cache_lock:
@@ -334,6 +337,7 @@ def _run_predictions(gw=None):
         )
         chip_advisor = ChipAdvisor(predictions, gw_info, engine=engine)
         current_squad_ids = None
+        team_data = {}
         try:
             settings = _load_settings()
             team_id = settings.get("team_id")
@@ -357,7 +361,7 @@ def _run_predictions(gw=None):
             )
 
         chip_analysis = chip_advisor.analyze(
-            current_squad_ids=current_squad_ids
+            current_squad_ids=current_squad_ids, team_data=team_data,
         )
 
         from prediction_engine import PLAYER_ROLE_MODEL_VERSION
@@ -1948,6 +1952,7 @@ def api_chip_analysis():
             team_id = settings.get("team_id")
 
             current_squad_ids = None
+            team_data = {}
 
             if team_id:
                 from my_team import fetch_my_team
@@ -1970,7 +1975,7 @@ def api_chip_analysis():
             )
 
             analysis = chip_advisor.analyze(
-                current_squad_ids=current_squad_ids
+                current_squad_ids=current_squad_ids, team_data=team_data,
             )
 
         finally:
@@ -2652,11 +2657,10 @@ def api_season_chips():
         HALF_CUTOFF = 20
 
         squad_ids = None
-        chips_available = ALL_CHIPS.copy()
         chips_used_list = []
         bank = 0.0
-
-        current_half = 2
+        selling_prices = {}
+        free_hit_used_gws = set()
 
         chip_usage = {
             1: {
@@ -2684,8 +2688,7 @@ def api_season_chips():
 
         if team_id:
             try:
-                from my_team import fetch_my_team
-                from data_fetcher import get_current_gameweek
+                from my_team import fetch_my_team, squad_selling_prices
 
                 td = fetch_my_team(team_id)
 
@@ -2722,41 +2725,7 @@ def api_season_chips():
                         []
                     )
 
-                    # ------------------------------------------------
-                    # Current / planning GW
-                    #
-                    # Bootstrap is authoritative for current GW.
-                    # If that fails, use fetch_my_team()'s already
-                    # calculated planning_gw.
-                    # ------------------------------------------------
-
-                    try:
-                        cgw = get_current_gameweek()
-
-                    except Exception:
-                        cgw = (
-                            td.get(
-                                "info",
-                                {},
-                            ).get(
-                                "planning_gw",
-                                1,
-                            )
-                        )
-
-                    try:
-                        cgw = int(cgw)
-                    except (
-                        TypeError,
-                        ValueError,
-                    ):
-                        cgw = 1
-
-                    current_half = (
-                        2
-                        if cgw >= HALF_CUTOFF
-                        else 1
-                    )
+                    selling_prices = squad_selling_prices(td)
 
                     # =================================================
                     # CHIP AVAILABILITY — 2026/27
@@ -2807,21 +2776,9 @@ def api_season_chips():
                             else 1
                         )
 
-                        chip_usage[
-                            chip_half
-                        ][code] = True
-
-                    # ------------------------------------------------
-                    # Available chips for current half
-                    # ------------------------------------------------
-
-                    chips_available = [
-                        code
-                        for code in ALL_CHIPS
-                        if not chip_usage[
-                            current_half
-                        ][code]
-                    ]
+                        chip_usage[chip_half][code] = True
+                        if code == "FH":
+                            free_hit_used_gws.add(chip_gw)
 
                 else:
                     print(
@@ -2874,9 +2831,9 @@ def api_season_chips():
 
             bootstrap = fetch_bootstrap()
 
-            next_gw = get_next_gameweek(
-                bootstrap
-            )
+            next_gw = get_next_gameweek(bootstrap)
+            current_half = 2 if next_gw >= HALF_CUTOFF else 1
+            chips_available = [code for code in ALL_CHIPS if not chip_usage[current_half][code]]
 
             # ========================================================
             # PRESEASON FAST PATH
@@ -2898,9 +2855,9 @@ def api_season_chips():
                 result = {
                     "from_gw": 1,
 
-                    "to_gw": 38,
+                    "to_gw": HALF_CUTOFF - 1,
 
-                    "remaining_gws": 38,
+                    "remaining_gws": HALF_CUTOFF - 1,
 
                     "gw_metadata": {},
 
@@ -2941,7 +2898,7 @@ def api_season_chips():
                                     "reason_code": "PRESEASON",
                                 }
 
-                                for gw in range(1, 39)
+                                for gw in range(1, HALF_CUTOFF)
                             ],
 
                             "score_available": False,
@@ -3045,11 +3002,7 @@ def api_season_chips():
                     if isinstance(c, dict)
                 ]
 
-                result["current_half"] = (
-                    current_half
-                    if settings.get("team_id")
-                    else 2
-                )
+                result["current_half"] = current_half
 
                 result[
                     "half_cutoff"
@@ -3125,6 +3078,8 @@ def api_season_chips():
                 chips_available=chips_available,
                 current_squad_ids=squad_ids,
                 bank=bank,
+                selling_prices=selling_prices,
+                free_hit_used_gws=free_hit_used_gws,
             )
 
             # ========================================================
@@ -3218,11 +3173,7 @@ def api_season_chips():
             for c in chips_used_list
             if isinstance(c, dict)
         ]
-        result["current_half"] = (
-            current_half
-            if settings.get("team_id")
-            else 2
-        )
+        result["current_half"] = current_half
         result["half_cutoff"] = HALF_CUTOFF
         result["all_used"] = (len(chips_available) == 0)
 
