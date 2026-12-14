@@ -173,11 +173,21 @@ class PredictionEngine:
         self.dgw_teams = {}
         self.bgw_teams = set()
 
-        # API-Football historical Championship data
-        # One API call, then persistent cache.
         previous_priors = self._build_previous_season_priors()
-        self.championship_history = get_championship_player_history(self.bootstrap, year_offset=-1)
-        self._prepare_championship_roles()
+        self.championship_history = []
+        needs_championship_roles = any(
+            p.get("team") in self.promoted_team_ids and self._current_season_role_weight(p) < 1.0
+            for p in self.players.values()
+        )
+        if needs_championship_roles:
+            try:
+                self.championship_history = get_championship_player_history(self.bootstrap, year_offset=-1)
+                if self.championship_history:
+                    self._prepare_championship_roles()
+            except Exception as exc:
+                # Optional historical enrichment must never block fresh FPL predictions.
+                print(f"[CHAMPIONSHIP] Role history unavailable ({type(exc).__name__})")
+                self.championship_history = []
         self.team_stats = build_team_stats(
             self.fixtures,
             self.teams,

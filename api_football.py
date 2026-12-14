@@ -1,7 +1,6 @@
 import json
 import os
 import time
-from pathlib import Path
 import requests
 
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
@@ -16,13 +15,6 @@ _supabase = None
 
 APIFOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "")
 APIFOOTBALL_BASE = "https://apiv3.apifootball.com/"
-
-API_FOOTBALL_CACHE_DIR = (
-    Path(__file__).parent / "cache" / "api_football"
-)
-API_FOOTBALL_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-API_FOOTBALL_CACHE_TTL = 60 * 60 * 24 * 30  # 30 days
 
 ENGLAND_COUNTRY_ID = 44
 CHAMPIONSHIP_NAME = "Championship"
@@ -188,42 +180,27 @@ def apifootball_call(
     action,
     cache_key=None,
     cache_ttl=None,
+    *,
+    accept=None,
+    read_cache=True,
     **params,
 ):
     """
     Make an API-Football call with persistent
     Supabase Storage caching.
 
-    Cache-first:
-        Supabase Storage -> API-Football
-
-    If API-Football fails, the last cached response
-    is used when available.
+    Use the Supabase cache first. If accept is provided, only accepted
+    responses can be reused or saved. read_cache=False makes a fresh request.
     """
 
-    if not APIFOOTBALL_KEY:
-        print(
-            "[API-FOOTBALL] ERROR: "
-            "API_FOOTBALL_KEY is not set"
-        )
-        return None
-
-    if cache_ttl is None:
-        cache_ttl = API_FOOTBALL_CACHE_TTL
-
-    # -------------------------------------------------
-    # SUPABASE CACHE
-    # -------------------------------------------------
-
-    cached_data = None
-
-    if cache_key:
-        cached_data, _ = _load_storage_cache(
-            cache_key
-        )
-
-        if cached_data is not None:
+    if cache_key and read_cache:
+        cached_data, _ = _load_storage_cache(cache_key)
+        if cached_data is not None and (accept is None or accept(cached_data)):
             return cached_data
+
+    if not APIFOOTBALL_KEY:
+        print("[API-FOOTBALL] API_FOOTBALL_KEY is not set")
+        return None
 
     # -------------------------------------------------
     # API REQUEST
@@ -259,6 +236,9 @@ def apifootball_call(
         response.raise_for_status()
 
         data = response.json()
+        if accept is not None and not accept(data):
+            print(f"[API-FOOTBALL] Unusable response for {action}")
+            return None
 
         if isinstance(data, list):
             print(
@@ -283,58 +263,45 @@ def apifootball_call(
 
         return data
 
-    except Exception as e:
-
-        print(
-            "[API-FOOTBALL] ERROR:",
-            repr(e),
-        )
-
-        # -------------------------------------------------
-        # FALLBACK TO EXISTING CACHE
-        # -------------------------------------------------
-
-        if cache_key:
-            stale_data, _ = _load_storage_cache(
-                cache_key
-            )
-
-            if stale_data is not None:
-                print(
-                    "[API-FOOTBALL] "
-                    "USING STALE SUPABASE CACHE:",
-                    cache_key,
-                )
+    except (requests.RequestException, ValueError) as exc:
+        # Requests exceptions can embed the query string, which includes the API key.
+        print(f"[API-FOOTBALL] {action} failed ({type(exc).__name__})")
+        if cache_key and read_cache:
+            stale_data, _ = _load_storage_cache(cache_key)
+            if stale_data is not None and (accept is None or accept(stale_data)):
                 return stale_data
         return None
 
+
+def _find_championship_league(data):
+    if not isinstance(data, list):
+        return None
+
+    names = {"championship", "efl championship", "england championship", "sky bet championship"}
+    for league in data:
+        if not isinstance(league, dict):
+            continue
+        name = " ".join(str(league.get("league_name", "")).lower().replace("-", " ").split())
+        country_id = league.get("country_id")
+        if (
+            name in names
+            and (country_id is None or str(country_id) == str(ENGLAND_COUNTRY_ID))
+            and _to_int(str(league.get("league_id", ""))) > 0
+        ):
+            return league
+    return None
+
+
 def get_championship_league():
-    """
-    Automatically find the current Championship league.
-    We do NOT hard-code the league ID here.
-    """
+    """Find the Championship, retrying against the provider if the cache has no match."""
     data = apifootball_call(
         "get_leagues",
         cache_key="england_leagues",
-        cache_ttl=60 * 60 * 24 * 7,
         country_id=ENGLAND_COUNTRY_ID,
+        accept=_find_championship_league,
     )
+    return _find_championship_league(data)
 
-    if not isinstance(data, list):
-        raise RuntimeError(
-            "API-Football get_leagues returned no usable data"
-        )
-
-    for league in data:
-        if (
-            str(league.get("league_name", "")).strip().lower()
-            == CHAMPIONSHIP_NAME.lower()
-        ):
-            return league
-
-    raise RuntimeError(
-        "England Championship was not found in API-Football"
-    )
 
 def get_fpl_season_dates(bootstrap, year_offset=0):
     """
@@ -381,6 +348,8 @@ def get_championship_config(bootstrap, year_offset=0):
     """
 
     league = get_championship_league()
+    if league is None:
+        return None
     season_info = get_fpl_season_dates(bootstrap,  year_offset=year_offset)
     config = {
         "league_id": str(
@@ -852,6 +821,8 @@ def get_player_championship_history(
     """
 
     config = get_championship_config(bootstrap)
+    if config is None:
+        return []
 
     return get_historical_player_stats(
         league_id=config["league_id"],
@@ -1017,35 +988,46 @@ def get_championship_player_history(
     immediately preceding the current FPL season.
     """
 
-    config = get_championship_config(bootstrap, year_offset=year_offset)
-    season_key = (config["season"].replace("/", "_"))
-    cache_key = (f"championship_events_"f"{season_key}")
-    if force_refresh:
-        cache_file = (
-            API_FOOTBALL_CACHE_DIR
-            / f"{cache_key}.json"
-        )
-        if cache_file.exists():
-            cache_file.unlink()
+    season = get_fpl_season_dates(bootstrap, year_offset=year_offset)
+    season_key = season["season"].replace("/", "_")
+    cache_key = f"championship_events_{season_key}"
+
+    # A usable season archive is enough to build role priors. The league
+    # catalogue is only needed when making a fresh events request.
+    previous, _ = _load_storage_cache(cache_key)
+    if not _valid_championship_events(previous):
+        previous = []
+    if previous and not force_refresh:
+        return previous
+
+    league = get_championship_league()
+    if league is None:
+        print("[API-FOOTBALL] Championship league unavailable")
+        return previous
+
     events = apifootball_call(
         "get_events",
         cache_key=cache_key,
-        cache_ttl=60 * 60 * 24 * 30,
-        league_id=config["league_id"],
+        accept=_valid_championship_events,
+        read_cache=False,
+        league_id=str(league["league_id"]),
         **{
-            "from": config["from_date"],
-            "to": config["to_date"],
+            "from": season["from_date"],
+            "to": season["to_date"],
             "withPlayerStats": 1,
         },
     )
-    if not isinstance(events, list):
-        print(
-            "[API-FOOTBALL] ERROR: "
-            "Championship events unavailable"
-        )
-        return []
+    return events or previous
 
-    return events
+
+def _valid_championship_events(events):
+    return (
+        isinstance(events, list)
+        and bool(events)
+        and all(isinstance(event, dict) for event in events)
+        and any(_get_event_id(event) for event in events)
+    )
+
 
 # ============================================================
 # PLAYER SEASON SUMMARY

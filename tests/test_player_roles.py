@@ -1,6 +1,10 @@
 import copy
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import requests
+
+import api_football
 
 import data_fetcher
 from prediction_engine import PredictionEngine, PLAYER_ROLE_MODEL_VERSION, sanitize_legacy_role_cache
@@ -280,6 +284,125 @@ class RoleSourceTests(unittest.TestCase):
                 data_fetcher.fetch_player_detail(1)
             self.assertEqual(get.call_count,2)
             self.assertEqual(get.call_args.kwargs['cache_ttl'],data_fetcher.PLAYER_DETAIL_TTL)
+
+
+class ChampionshipCacheTests(unittest.TestCase):
+    bootstrap = {"events": [{"id": 1, "deadline_time": "2026-08-14T18:30:00Z"}]}
+    champions = [{"country_id": "44", "league_name": "England - Championship", "league_id": "21"}]
+    unrelated = [
+        {"country_id": "44", "league_name": "Women's Championship", "league_id": "24"},
+        {"country_id": "99", "league_name": "Championship", "league_id": "42"},
+    ]
+
+    def setUp(self):
+        for patcher in (
+            patch.object(api_football, "APIFOOTBALL_KEY", "test-key"),
+            patch.object(api_football.time, "sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_unusable_league_cache_is_refetched_and_replaced(self):
+        response = Mock()
+        response.json.return_value = self.champions
+        with (
+            patch.object(api_football, "_load_storage_cache", return_value=(self.unrelated, None)),
+            patch.object(api_football, "_save_storage_cache") as save,
+            patch.object(api_football.requests, "get", return_value=response) as get,
+        ):
+            league = api_football.get_championship_league()
+        self.assertEqual(league, self.champions[0])
+        self.assertEqual(get.call_args.kwargs["params"]["action"], "get_leagues")
+        get.assert_called_once()
+        save.assert_called_once_with("england_leagues", self.champions)
+
+    def test_unusable_provider_response_does_not_replace_cache_or_block_history_load(self):
+        response = Mock()
+        response.json.return_value = self.unrelated
+        with (
+            patch.object(api_football, "_load_storage_cache", side_effect=[(None, None), (self.unrelated, None)]),
+            patch.object(api_football, "_save_storage_cache") as save,
+            patch.object(api_football.requests, "get", return_value=response) as get,
+        ):
+            events = api_football.get_championship_player_history(self.bootstrap)
+        self.assertEqual(events, [])
+        get.assert_called_once()
+        save.assert_not_called()
+
+    def test_previous_season_events_are_reused_without_league_lookup(self):
+        events = [{"match_id": "401"}]
+        with (
+            patch.object(api_football, "_load_storage_cache", return_value=(events, None)) as load,
+            patch.object(api_football, "get_championship_league") as lookup,
+            patch.object(api_football.requests, "get") as get,
+        ):
+            result = api_football.get_championship_player_history(self.bootstrap)
+        self.assertEqual(result, events)
+        load.assert_called_once_with("championship_events_2025_2026")
+        lookup.assert_not_called()
+        get.assert_not_called()
+
+    def test_recovered_league_fetches_and_saves_the_requested_season(self):
+        events = [{"match_id": "401"}]
+        league_response = Mock(status_code=200)
+        league_response.json.return_value = self.champions
+        events_response = Mock(status_code=200)
+        events_response.json.return_value = events
+        with (
+            patch.object(api_football, "_load_storage_cache", side_effect=[({"error": "bad archive"}, None),
+                                                                            (self.unrelated, None)]),
+            patch.object(api_football, "_save_storage_cache") as save,
+            patch.object(api_football.requests, "get", side_effect=[league_response, events_response]) as get,
+        ):
+            result = api_football.get_championship_player_history(self.bootstrap)
+        self.assertEqual(result, events)
+        params = get.call_args.kwargs["params"]
+        self.assertEqual((params["league_id"], params["from"], params["to"]),
+                         ("21", "2025-08-01", "2026-05-31"))
+        save.assert_any_call("championship_events_2025_2026", events)
+
+    def test_failed_provider_request_does_not_reuse_invalid_league_cache(self):
+        with (
+            patch.object(api_football, "_load_storage_cache", return_value=(self.unrelated, None)),
+            patch.object(api_football.requests, "get", side_effect=requests.Timeout),
+        ):
+            self.assertIsNone(api_football.get_championship_league())
+
+
+class ChampionshipInitializationTests(unittest.TestCase):
+    def build_engine(self, games, history):
+        p = player(previous_minutes=0, previous_starts=None, previous_games=0, minutes=games * 90, starts=games)
+        sample = engine(p, games=games)
+        def previous_priors(model):
+            model.promoted_team_ids = {1}
+            return {}
+        with (
+            patch("prediction_engine.fetch_bootstrap", return_value=sample.bootstrap),
+            patch("prediction_engine.fetch_fixtures", return_value=sample.fixtures),
+            patch("prediction_engine.build_player_map", return_value=sample.players),
+            patch("prediction_engine.build_team_map", return_value=sample.teams),
+            patch("prediction_engine.get_next_gameweek", return_value=games + 1),
+            patch("prediction_engine.get_current_gameweek", return_value=games),
+            patch("prediction_engine.build_team_stats", return_value={}),
+            patch.object(PredictionEngine, "_build_previous_season_priors", previous_priors),
+            patch("prediction_engine.get_championship_player_history", side_effect=history) as fetch,
+        ):
+            model = PredictionEngine(require_fresh_fpl=True)
+        return model, p, fetch
+
+    def test_gw15_initialization_skips_championship_after_promoted_team_phaseout(self):
+        model, p, fetch = self.build_engine(14, RuntimeError("league unavailable"))
+        self.assertEqual(model.next_gw, 15)
+        fetch.assert_not_called()
+        profile, _ = role(model, p)
+        self.assertEqual(profile["historical_role_weight"], 0)
+        self.assertEqual(profile["p_start"], 1)
+
+    def test_optional_championship_failure_cannot_abort_an_early_season_refresh(self):
+        model, p, fetch = self.build_engine(1, RuntimeError("league unavailable"))
+        fetch.assert_called_once_with(model.bootstrap, year_offset=-1)
+        self.assertEqual(model.championship_history, [])
+        self.assertEqual(model.get_player_role_prior(p)["source"], "position_prior")
 
 
 if __name__=='__main__': unittest.main()
