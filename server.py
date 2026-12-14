@@ -24,7 +24,7 @@ import psutil
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from data_fetcher import fetch_bootstrap
+from data_fetcher import fetch_bootstrap, get_next_gameweek
 from supabase import create_client
 
 
@@ -74,6 +74,8 @@ _current_refresh_interval = NORMAL_REFRESH_INTERVAL
 _last_refresh = 0
 _last_known_gw = None
 _last_known_gw_finished = None
+_last_known_target_gw = None
+_REFRESH_RETRY_SECONDS = 300
 _refresh_lock = threading.Lock()
 _refresh_thread_started = False
 _prediction_status = {"running": False, "started_at": None, "finished_at": None, "last_error": None,}
@@ -295,6 +297,7 @@ except Exception as _e:
 
 
 def _run_predictions(gw=None):
+    global _last_refresh
     import time as _t
     from prediction_engine import PredictionEngine
     from squad_optimizer import SquadOptimizer, ChipAdvisor
@@ -304,10 +307,11 @@ def _run_predictions(gw=None):
         print("[REFRESH] Prediction already running — skipping.")
         return None
 
+    _prediction_status.update(running=True, started_at=time.time(), last_error=None)
     try:
         t0 = _t.time()
         print("[ENGINE] Creating PredictionEngine...")
-        engine = PredictionEngine()
+        engine = PredictionEngine(require_fresh_fpl=True)
         print(
             f"  [TIMING] PredictionEngine init: "
             f"{_t.time() - t0:.1f}s"
@@ -425,6 +429,8 @@ def _run_predictions(gw=None):
         )
 
         os.replace(latest_tmp, latest)
+        if target_gw == engine.next_gw:
+            _last_refresh = time.time()
 
         # Compact accuracy snapshots survive Render's ephemeral filesystem.
         try:
@@ -467,172 +473,83 @@ def _run_predictions(gw=None):
         print("[ENGINE] Prediction run complete; large objects released.")
         return output
 
+    except Exception:
+        _prediction_status["last_error"] = "Prediction refresh failed. Showing the last saved data if available."
+        raise
     finally:
+        _prediction_status.update(running=False, finished_at=time.time())
         _prediction_run_lock.release()
         print("[ENGINE] Prediction lock released.")
 
 
-def _refresh_data():
-    global _last_refresh
-    if not _refresh_lock.acquire(blocking=False):
-        print("  [REFRESH] Already running, skipping.")
+def _refresh_data(gw=None, *, reserved=False):
+    if not reserved and not _refresh_lock.acquire(blocking=False):
+        print("[REFRESH] Already running, skipping.")
         return
     try:
-        # PERF: only wipe the FPL-API cache on *periodic* refreshes. On a cold
-        # start there is nothing to wipe, and deleting the dir we just warmed
-        # up would force re-downloading every FPL endpoint again.
-        is_first_run = (_last_refresh == 0)
-        cache_dir = BASE_DIR / "cache"
-        if cache_dir.exists() and not is_first_run:
-            volatile_cache_files = ("bootstrap.json", "fixtures.json")
-            for filename in volatile_cache_files:
-                f = cache_dir / filename
-                try:
-                    if f.exists():
-                        f.unlink()
-                except Exception:
-                    pass
-        print(f"  [REFRESH] {datetime.now().strftime('%H:%M:%S')} — Running predictions...")
-        _run_predictions()
-        _last_refresh = time.time()
-        print(f"  [REFRESH] {datetime.now().strftime('%H:%M:%S')} — Done.")
-    except Exception as e:
-        print(e)
-        traceback.print_exc()
+        print(f"[REFRESH] {datetime.now().strftime('%H:%M:%S')} — Running predictions...")
+        return _run_predictions(gw)
+    except Exception:
+        app.logger.exception("Prediction refresh failed")
     finally:
         _refresh_lock.release()
 
 
 def _auto_refresh_loop():
-    global _last_refresh, _last_known_gw
-    global _last_known_gw_finished, _current_refresh_interval
-    # PERF: if there are NO predictions on disk (cold Render container), kick
-    # off the first generation IMMEDIATELY so users don't stare at the
-    # "server just started up, 1-2 minutes" card for 90s of idle sleep.
-    # When predictions already exist, give the worker a short breather before
-    # running the periodic refresh (so we don't fight with first-request bursts).
-    try:
-        existing = list(OUTPUT_DIR.glob("gw*_predictions.json")) if OUTPUT_DIR.exists() else []
-    except Exception:
-        existing = []
-    if not existing:
-        restored = restore_prediction_cache()
-        if restored:
-            print("  [AUTO-REFRESH] Restored cache from Supabase - serving stale data and refreshing in background.")
-            time.sleep(20)
-        else:
-            try:
-                print("  [AUTO-REFRESH] No cache available - generating immediately.")
-                _refresh_data()
-            except Exception as e:
-                print(f"  [AUTO-REFRESH] Initial cold-start refresh failed: {e}")
-    else:
-        print("  [AUTO-REFRESH] Existing predictions found - delaying refresh.")
-        time.sleep(20)
-    try:
-        from data_fetcher import get_current_gameweek, fetch_bootstrap
+    global _last_known_gw, _last_known_gw_finished
+    global _last_known_target_gw, _current_refresh_interval
+    from data_fetcher import get_current_gameweek
 
-        bootstrap = fetch_bootstrap()
-        _last_known_gw = get_current_gameweek(bootstrap)
-        current_event = next(
-            (
-                e for e in bootstrap.get("events", [])
-                if e.get("id") == _last_known_gw
-            ),
-            None
-        )
-        _last_known_gw_finished = bool(
-            current_event and current_event.get("finished")
-        )
-        print(
-            "[AUTO-REFRESH] Starting GW:",
-            _last_known_gw,
-            "finished:",
-            _last_known_gw_finished
-        )
+    try:
+        existing = OUTPUT_DIR.exists() and any(OUTPUT_DIR.glob("*predictions.json"))
+        if not existing:
+            restored = restore_prediction_cache()
+            if restored:
+                print("[AUTO-REFRESH] Restored cache. Refreshing in the background.")
     except Exception:
-        pass
+        app.logger.exception("Could not restore prediction cache")
 
     while True:
         try:
-            refresh_interval = NORMAL_REFRESH_INTERVAL
-            try:
-                bootstrap = fetch_bootstrap()
-                current_gw = get_current_gameweek(bootstrap)
-                current_event = next(
-                    (
-                        e for e in bootstrap["events"]
-                        if e["id"] == current_gw
-                    ),
-                    None
-                )
-                if current_event and current_event.get("deadline_time"):
-                    deadline = datetime.fromisoformat(
-                        current_event["deadline_time"].replace("Z", "+00:00")
-                    )
-                    seconds_to_deadline = (
-                        deadline - datetime.now(timezone.utc)
-                    ).total_seconds()
-                    if 0 < seconds_to_deadline <= FINAL_DEADLINE_WINDOW:
-                        refresh_interval = FINAL_DEADLINE_REFRESH
-                        print("[AUTO-REFRESH] Final deadline window - using 1h refresh")
-                    elif 0 < seconds_to_deadline <= DEADLINE_WINDOW:
-                        refresh_interval = DEADLINE_REFRESH_INTERVAL
-                        print("[AUTO-REFRESH] Deadline approaching - using 2h refresh")
-            except Exception as e:
-                print("[AUTO-REFRESH] Deadline check failed:", e)
-            _current_refresh_interval = refresh_interval
-            try:
-                current_gw = get_current_gameweek(bootstrap)
-            except Exception as e:
-                print("[AUTO-REFRESH] GW check failed:", e)
-                current_gw = _last_known_gw
-            current_event = next(
-                (
-                    e for e in bootstrap.get("events", [])
-                    if e.get("id") == current_gw
-                ),
-                None
+            bootstrap = fetch_bootstrap()
+            current_gw = get_current_gameweek(bootstrap)
+            target_gw = get_next_gameweek(bootstrap)
+            events = {event["id"]: event for event in bootstrap["events"]}
+            finished = bool(events.get(current_gw, {}).get("finished"))
+            _current_refresh_interval = NORMAL_REFRESH_INTERVAL
+            deadline = events.get(target_gw, {}).get("deadline_time")
+            deadline_at = _parse_forecast_time(deadline)
+            if deadline_at is not None:
+                seconds_to_deadline = deadline_at - time.time()
+                if 0 < seconds_to_deadline <= FINAL_DEADLINE_WINDOW:
+                    _current_refresh_interval = FINAL_DEADLINE_REFRESH
+                elif 0 < seconds_to_deadline <= DEADLINE_WINDOW:
+                    _current_refresh_interval = DEADLINE_REFRESH_INTERVAL
+
+            changed = _last_known_gw is not None and (
+                current_gw != _last_known_gw
+                or target_gw != _last_known_target_gw
+                or finished != _last_known_gw_finished
             )
+            _last_known_gw = current_gw
+            _last_known_target_gw = target_gw
+            _last_known_gw_finished = finished
 
-            current_gw_finished = bool(
-                current_event and current_event.get("finished")
-            )
-
-            gw_changed = current_gw != _last_known_gw
-            gw_finished_changed = (
-                current_gw == _last_known_gw
-                and current_gw_finished != _last_known_gw_finished
-            )
-
-            if gw_changed:
-                print(
-                    f"[AUTO-REFRESH] GW changed "
-                    f"{_last_known_gw}->{current_gw}"
-                )
-                _last_known_gw = current_gw
-                _last_known_gw_finished = current_gw_finished
+            last_attempt = _prediction_status["finished_at"] or 0
+            retry_delay_passed = time.time() - last_attempt >= _REFRESH_RETRY_SECONDS
+            failed = bool(_prediction_status["last_error"])
+            due = time.time() - _last_refresh >= _current_refresh_interval
+            if (changed or due or failed) and (not failed or retry_delay_passed):
                 _refresh_data()
-
-            elif gw_finished_changed:
-                print(
-                    f"[AUTO-REFRESH] GW{current_gw} finished "
-                    f"({_last_known_gw_finished}->{current_gw_finished})"
-                )
-                _last_known_gw_finished = current_gw_finished
+        except Exception:
+            app.logger.exception("Automatic refresh check failed")
+            # Without a bootstrap or a readable cache, let the normal refresh
+            # path retry so its status is visible to the dashboard.
+            last_attempt = _prediction_status["finished_at"] or 0
+            if time.time() - max(last_attempt, _last_refresh) >= _REFRESH_RETRY_SECONDS:
                 _refresh_data()
+        time.sleep(60)
 
-            elif time.time() - _last_refresh >= refresh_interval:
-                print(
-                    f"[AUTO-REFRESH] Interval reached "
-                    f"({refresh_interval/3600:.0f}h)"
-                )
-                _refresh_data()
-
-            time.sleep(60)
-        except Exception as e:
-            print(f"  [AUTO-REFRESH] Error: {e}")
-            time.sleep(300)
 
 def _ensure_refresh_thread():
     """Start refresh thread exactly once per process."""
@@ -709,6 +626,24 @@ def _get_auth_user():
 _PREDICTIONS_MEMO = {"key": None, "preds": [], "data": {}}
 _PREDICTIONS_LOCK = threading.Lock()
 
+def _parse_forecast_time(value):
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        return stamp.timestamp()
+    except (AttributeError, ValueError, OverflowError):
+        return None
+
+
+def _prediction_cache_status(data, source):
+    generated = _parse_forecast_time(data.get("generated_at"))
+    wrong_gw = _last_known_target_gw is not None and data.get("gameweek") != _last_known_target_gw
+    if generated is None or time.time() - generated >= _current_refresh_interval or wrong_gw:
+        return "stale"
+    return source
+
+
 def _cached_predictions():
     # Load newest GW prediction cache. Falls back to latest_predictions.json if refresh cache is unavailable.
     print("[CACHE DEBUG] Local files =", [f.name for f in OUTPUT_DIR.glob("*")])
@@ -733,24 +668,11 @@ def _cached_predictions():
                 if data:
                     from prediction_engine import sanitize_legacy_role_cache
                     data = sanitize_legacy_role_cache(data)
-                    cached_gw = data.get("gameweek")
-                    status = "supabase"
-                    try:
-                        from data_fetcher import get_current_gameweek
-                        current_gw = get_current_gameweek()
-                        if cached_gw != current_gw:
-                            status = "stale"
-                            print(
-                                f"[CACHE] Supabase old GW {cached_gw}, current GW {current_gw}"
-                            )
-                    except Exception as e:
-                        print("[CACHE] GW check failed:", e)
-                    print("[CACHE] Loaded predictions from Supabase Storage")
-                    return (data.get("predictions", []), data, status)
+                    return data.get("predictions", []), data, _prediction_cache_status(data, "supabase")
             except Exception as e:
                 print("[CACHE] Supabase fallback failed:", e)
             return [], {}, "preparing"
-        status = "stale"
+        status = "ready"
 
     try:
         mtime = p.stat().st_mtime
@@ -763,7 +685,7 @@ def _cached_predictions():
             return (
                 _PREDICTIONS_MEMO["preds"],
                 _PREDICTIONS_MEMO["data"],
-                _PREDICTIONS_MEMO.get("status", status)
+                _prediction_cache_status(_PREDICTIONS_MEMO["data"], status)
             )
     try:
         data = json.loads(
@@ -782,24 +704,13 @@ def _cached_predictions():
     data = sanitize_legacy_role_cache(data)
     preds = data.get("predictions", [])
 
-    cached_gw = data.get("gameweek")
-    try:
-        from data_fetcher import get_current_gameweek
-        current_gw = get_current_gameweek()
-
-        if cached_gw != current_gw:
-            status = "stale"
-            print(f"[CACHE] Old GW cache {cached_gw}, current GW {current_gw}")
-    except Exception as e:
-        print("[CACHE] GW check failed:", e)
-
     with _PREDICTIONS_LOCK:
         _PREDICTIONS_MEMO["key"] = key
         _PREDICTIONS_MEMO["preds"] = preds
         _PREDICTIONS_MEMO["data"] = data
         _PREDICTIONS_MEMO["status"] = status
     print("[CACHE LOADED]",p.name,len(preds),"players","status:",status)
-    return preds, data, status
+    return preds, data, _prediction_cache_status(data, status)
 
 # Endpoints safe to cache privately in the browser for a short time.
 _BROWSER_CACHE_API = {
@@ -1609,31 +1520,19 @@ def api_run():
     if not user or user.get("plan") != "admin":
         return jsonify({"error": "Admin access required to trigger prediction run"}), 403
     gw = request.args.get("gw", 0, type=int) or None
-    if not _refresh_lock.acquire(blocking=False):
+    return _queue_prediction_refresh(gw)
+
+
+def _queue_prediction_refresh(gw=None):
+    if _prediction_run_lock.locked() or not _refresh_lock.acquire(blocking=False):
         return jsonify({"ok": False, "message": "A refresh is already running"}), 409
-    _refresh_lock.release()  # just checking availability; _run_predictions_bg re-acquires it
-    threading.Thread(target=_run_predictions_bg, args=(gw,), daemon=True).start()
-    return jsonify({"ok": True, "message": "Prediction run started"})
-
-def _run_predictions_bg(gw):
-    global _prediction_status
-
     try:
-        _prediction_status["running"] = True
-        _prediction_status["started_at"] = time.time()
-        _prediction_status["last_error"] = None
-        result = _run_predictions(gw)
-        if result is None:
-            print("[RUN] Prediction generation skipped — another run is active.")
-            return
-        print("[RUN] Prediction generation completed")
-    except Exception as e:
-        _prediction_status["last_error"] = str(e)
-        print("[RUN] Prediction failed:", e)
-        traceback.print_exc()
-    finally:
-        _prediction_status["running"] = False
-        _prediction_status["finished_at"] = time.time()
+        threading.Thread(target=_refresh_data, args=(gw,), kwargs={"reserved": True}, daemon=True).start()
+    except Exception:
+        _refresh_lock.release()
+        app.logger.exception("Could not start refresh")
+        return jsonify({"ok": False, "error": "Could not start refresh"}), 503
+    return jsonify({"ok": True, "message": "Refresh started"}), 202
 
 
 @app.route("/api/refresh")
@@ -1642,15 +1541,25 @@ def api_refresh():
     user = _get_auth_user()
     if not user or user.get("plan") != "admin":
         return jsonify({"error": "Admin access required"}), 403
-    threading.Thread(target=_refresh_data, daemon=True).start()
-    return jsonify({"ok": True, "message": "Refresh started"})
+    return _queue_prediction_refresh()
+
 
 @app.route("/api/refresh-status")
 def api_refresh_status():
+    _, data, status = _cached_predictions()
+    generated = _parse_forecast_time(data.get("generated_at"))
+    age = max(0, int(time.time() - generated)) if generated is not None else None
+    job = dict(_prediction_status)
     return jsonify({
-        "last_refresh": datetime.fromtimestamp(_last_refresh).isoformat() if _last_refresh else None,
-        "seconds_ago": int(time.time() - _last_refresh) if _last_refresh else None,
-        "interval_hours": _current_refresh_interval / 3600,"next_refresh_in": max(0,_current_refresh_interval - (time.time() - _last_refresh))
+        "last_refresh": data.get("generated_at"),
+        "seconds_ago": age,
+        "interval_hours": _current_refresh_interval / 3600,
+        "next_refresh_in": max(0, _current_refresh_interval - age) if age is not None and status != "stale" else 0,
+        "gameweek": data.get("gameweek"),
+        "target_gameweek": _last_known_target_gw,
+        "stale": status == "stale",
+        "running": job["running"] or _refresh_lock.locked(),
+        "last_error": job["last_error"],
     })
 
 

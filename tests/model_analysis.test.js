@@ -123,3 +123,19 @@ test('upcoming forecasts show a neutral waiting message without grades or an err
   assert.equal(h.nodes.get('model-analysis-result').style.display, 'none');
   assert.equal(h.nodes.get('model-analysis-btn').disabled, false);
 });
+
+test('a D grade with no suggested change leaves Apply disabled', async () => {
+  const h = harness([
+    {status: 202, body: {status: 'running', job_id: 'job'}},
+    {status: 200, body: {status: 'completed', job_id: 'job', result: {
+      averages: {mae: 2.14, rmse: 3.13, correlation: 0.195},
+      performance_grade: 'D (Needs Improvement)', weights_changed: false, gameweeks_analyzed: [14],
+      suggestions: [{issue: 'Low correlation', recommendation: 'This rule produced no weight change.'}],
+    }}}
+  ]);
+  await h.run();
+  assert.equal(h.nodes.get('model-apply-btn').disabled, true);
+  assert.match(h.nodes.get('model-grade').textContent, /^D /);
+  assert.match(h.nodes.get('model-suggestions').innerHTML, /Completed gameweeks analyzed — GW14/);
+  assert.match(h.nodes.get('model-suggestions').innerHTML, /no weight change/);
+});

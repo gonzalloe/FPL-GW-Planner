@@ -74,3 +74,34 @@ test('A previous retry cannot overwrite a newer load with the same auth token',a
   assert.equal(state.nodes.length,0);
   assert.equal(state.context.DATA.gameweek,11);
 });
+
+test('manual admin refresh sends auth and waits for publication before loading data', async () => {
+  const calls = [], nodes = {'refresh-btn': {}, 'refresh-status': {}};
+  const response = (status, body) => ({status, ok: status < 400, json: async () => body});
+  const published = {seconds_ago: 0, gameweek: 16, target_gameweek: 16, running: false};
+  const responses = [
+    response(202, {}),
+    response(200, {seconds_ago: 76 * 3600, gameweek: 15, target_gameweek: 16, stale: true, running: true}),
+    response(200, published),
+    response(200, published),
+  ];
+  const context = vm.createContext({
+    AUTH_USER: {plan: 'admin'},
+    authHeaders: () => ({Authorization: 'Bearer admin-session'}),
+    document: {getElementById: id => nodes[id]},
+    setTimeout: callback => queueMicrotask(callback),
+    fetch: async (url, options) => { calls.push([url, options]); return responses.shift(); },
+    loadData: async options => { calls.push(['loadData', options]); },
+    MANUAL_REFRESH_RUNNING: false,
+  });
+  for (const name of ['manualRefresh', 'updateRefreshStatus']) {
+    vm.runInContext(source.match(new RegExp(`async function ${name}\\([^]*?\\n\\}`))[0], context);
+  }
+  await context.manualRefresh();
+  assert.deepEqual(calls.map(([url]) => url),
+    ['/api/refresh', '/api/refresh-status', '/api/refresh-status', 'loadData', '/api/refresh-status']);
+  assert.equal(calls[0][1].headers.Authorization, 'Bearer admin-session');
+  assert.equal(calls[3][1].fresh, true);
+  assert.match(nodes['refresh-status'].textContent, /Updated GW16/);
+  assert.equal(nodes['refresh-btn'].disabled, false);
+});

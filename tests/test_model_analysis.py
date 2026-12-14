@@ -229,4 +229,91 @@ class AnalysisStorageTimeoutTests(unittest.TestCase):
             self.assertEqual(create.call_args.kwargs['options'].postgrest_client_timeout, 5)
 
 
+
+class WeightRecommendationTests(unittest.TestCase):
+    def test_poor_grade_can_have_no_weight_change_after_normalization(self):
+        analysis = {'averages': {'mae': 2.14, 'rmse': 3.13, 'correlation': 0.195},
+                    'gameweeks_analyzed': [14], 'individual_results': []}
+        weights = {'fixture_difficulty': 0.199, 'ict_index': 0.12, 'form': 0.163,
+                   'season_avg': 0.066, 'other': 0.456}
+        with patch.object(optimizer, 'analyze_recent_gameweeks', return_value=analysis), \
+             patch.object(optimizer, 'PREDICTION_WEIGHTS', weights):
+            result = optimizer.suggest_weight_adjustments()
+        self.assertTrue(result['performance_grade'].startswith('D'))
+        self.assertFalse(result['weights_changed'])
+        self.assertEqual(result['suggested_weights'], weights)
+        self.assertIn('no weight change', result['suggestions'][0]['recommendation'])
+
+    def test_actionable_recommendation_reports_the_actual_delta(self):
+        analysis = {'averages': {'mae': 2.14, 'correlation': 0.195}, 'individual_results': []}
+        weights = {'fixture_difficulty': 0.16, 'ict_index': 0.10, 'form': 0.60, 'season_avg': 0.14}
+        with patch.object(optimizer, 'analyze_recent_gameweeks', return_value=analysis), \
+             patch.object(optimizer, 'PREDICTION_WEIGHTS', weights):
+            result = optimizer.suggest_weight_adjustments()
+        self.assertTrue(result['weights_changed'])
+        self.assertGreater(result['suggested_weights']['fixture_difficulty'], weights['fixture_difficulty'])
+        self.assertIn('fixture difficulty +0.021', result['suggestions'][0]['recommendation'])
+
+
+class PredictionRefreshStatusTests(unittest.TestCase):
+    def test_status_reports_snapshot_age_and_upcoming_gw(self):
+        saved = '2026-12-11T03:34:16.301287+00:00'
+        now = server._parse_forecast_time(saved) + 76 * 3600
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(server, '_ensure_refresh_thread'), patch.object(server, '_auto_setup_accounts'), \
+             patch.object(server, 'OUTPUT_DIR', Path(directory)), \
+             patch.object(server, '_PREDICTIONS_MEMO', {}), \
+             patch.object(server, '_last_known_target_gw', 16), \
+             patch.object(server.time, 'time', return_value=now):
+            path = Path(directory) / 'gw15_predictions.json'
+            path.write_text(json.dumps({'gameweek': 15, 'generated_at': saved, 'predictions': []}))
+            first = server.app.test_client().get('/api/refresh-status').get_json()
+            self.assertEqual(first['seconds_ago'], 76 * 3600)
+            self.assertEqual(first['gameweek'], 15)
+            self.assertEqual(first['target_gameweek'], 16)
+            self.assertTrue(first['stale'])
+            # A memoized snapshot remains usable and is reclassified when the target changes.
+            with patch.object(server, '_last_known_target_gw', 15), \
+                 patch.object(server.time, 'time', return_value=now - 75 * 3600):
+                self.assertFalse(server.app.test_client().get('/api/refresh-status').get_json()['stale'])
+
+    def test_upcoming_deadline_controls_the_refresh_interval(self):
+        events = {'events': [
+            {'id': 15, 'is_current': True, 'is_next': False, 'finished': False,
+             'deadline_time': '2026-12-12T13:30:00Z'},
+            {'id': 16, 'is_current': False, 'is_next': True, 'finished': False,
+             'deadline_time': '2026-12-19T11:00:00Z'},
+        ]}
+        now = server._parse_forecast_time('2026-12-19T10:00:00Z')
+        with patch.object(server, 'fetch_bootstrap', return_value=events), \
+             patch.object(server, 'restore_prediction_cache'), \
+             patch.object(server, '_last_known_gw', 15), \
+             patch.object(server, '_last_known_target_gw', 15), \
+             patch.object(server, '_last_known_gw_finished', False), \
+             patch.object(server, '_current_refresh_interval', server.NORMAL_REFRESH_INTERVAL), \
+             patch.object(server, '_last_refresh', now - 30), \
+             patch.object(server, '_prediction_status', {'finished_at': None, 'last_error': None}), \
+             patch.object(server.time, 'time', return_value=now), \
+             patch.object(server.time, 'sleep', side_effect=SystemExit), \
+             patch.object(server, '_refresh_data') as refresh:
+            with self.assertRaises(SystemExit):
+                server._auto_refresh_loop()
+            refresh.assert_called_once_with()
+            self.assertEqual(server._last_known_target_gw, 16)
+            self.assertEqual(server._current_refresh_interval, 3600)
+
+
+    def test_failed_generation_keeps_last_success_time(self):
+        status = {"running": False, "last_error": None}
+        with patch.object(server, "_prediction_status", status), \
+             patch.object(server, "_last_refresh", 100), \
+             patch("prediction_engine.PredictionEngine", side_effect=RuntimeError("upstream timeout")) as engine:
+            with self.assertRaises(RuntimeError):
+                server._run_predictions()
+            self.assertEqual(server._last_refresh, 100)
+        engine.assert_called_once_with(require_fresh_fpl=True)
+        self.assertFalse(status["running"])
+        self.assertIn("refresh failed", status["last_error"])
+
+
 if __name__ == '__main__': unittest.main()

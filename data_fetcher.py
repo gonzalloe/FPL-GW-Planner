@@ -8,6 +8,8 @@ import time
 import requests
 import csv
 import io
+import os
+import tempfile
 from pathlib import Path
 from config import FPL_ENDPOINTS
 
@@ -19,7 +21,7 @@ REQUEST_DELAY = 0.3  # seconds between requests
 _PLAYER_DETAIL_MEMO = {}
 PLAYER_DETAIL_TTL = 600
 
-def _get(url: str, cache_key: str | None = None, cache_ttl: int = 300) -> dict | list:
+def _get(url: str, cache_key: str | None = None, cache_ttl: int = 300, *, allow_stale=True) -> dict | list:
     """GET with optional file-based cache (TTL in seconds). Falls back to stale cache on network error."""
     cache_file = None
     if cache_key:
@@ -35,24 +37,32 @@ def _get(url: str, cache_key: str | None = None, cache_ttl: int = 300) -> dict |
         data = resp.json()
         if cache_key:
             cache_file = CACHE_DIR / f"{cache_key}.json"
-            cache_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+            # Refresh checks and predictions can read the same file concurrently.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE_DIR, delete=False) as temp:
+                temp_path = temp.name
+                try:
+                    json.dump(data, temp, ensure_ascii=False)
+                    temp.close()
+                    os.replace(temp_path, cache_file)
+                finally:
+                    Path(temp_path).unlink(missing_ok=True)
         return data
     except (requests.ConnectionError, requests.Timeout, requests.RequestException) as e:
         # Fallback to stale cache if available
-        if cache_file and cache_file.exists():
+        if allow_stale and cache_file and cache_file.exists():
             print(f"[WARN] API unreachable ({e.__class__.__name__}), using cached {cache_key}")
             return json.loads(cache_file.read_text(encoding="utf-8"))
         raise
 
 
-def fetch_bootstrap() -> dict:
+def fetch_bootstrap(*, allow_stale=True) -> dict:
     """Fetch the main bootstrap-static data (all players, teams, events)."""
-    return _get(FPL_ENDPOINTS["bootstrap"], cache_key="bootstrap", cache_ttl=600)
+    return _get(FPL_ENDPOINTS["bootstrap"], cache_key="bootstrap", cache_ttl=600, allow_stale=allow_stale)
 
 
-def fetch_fixtures() -> list:
+def fetch_fixtures(*, allow_stale=True) -> list:
     """Fetch all fixtures for the season."""
-    return _get(FPL_ENDPOINTS["fixtures"], cache_key="fixtures", cache_ttl=600)
+    return _get(FPL_ENDPOINTS["fixtures"], cache_key="fixtures", cache_ttl=600, allow_stale=allow_stale)
 
 
 def fetch_player_detail(player_id: int) -> dict:

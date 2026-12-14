@@ -373,27 +373,49 @@ def suggest_weight_adjustments() -> Dict:
     
     suggestions = []
     current_weights = PREDICTION_WEIGHTS.copy()
-    
-    avg_mae = analysis['averages']['mae']
-    avg_correlation = analysis['averages']['correlation']
-    
-    # Suggest adjustments based on performance
+    candidate = current_weights.copy()
+    avg_mae = analysis["averages"]["mae"]
+    avg_correlation = analysis["averages"]["correlation"]
+
+    if avg_mae > 3.5:
+        candidate["form"] = max(candidate["form"], min(0.25, candidate["form"] + 0.03))
+        candidate["season_avg"] = min(candidate["season_avg"], max(0.05, candidate["season_avg"] - 0.02))
+    if avg_correlation < 0.5:
+        candidate["fixture_difficulty"] = max(candidate["fixture_difficulty"], min(0.20, candidate["fixture_difficulty"] + 0.03))
+        candidate["ict_index"] = max(candidate["ict_index"], min(0.12, candidate["ict_index"] + 0.02))
+
+    adjusted_weights = current_weights
+    if candidate != current_weights:
+        total = sum(candidate.values())
+        normalized = {key: round(value / total, 3) for key, value in candidate.items()}
+        intended_changes = any(
+            (candidate[key] - current_weights[key]) * (normalized[key] - round(current_weights[key], 3)) > 0
+            for key in candidate
+        )
+        if intended_changes:
+            adjusted_weights = normalized
+
+    def adjustment_summary(keys):
+        changes = [
+            f"{key.replace('_', ' ')} {adjusted_weights[key] - round(current_weights[key], 3):+.3f}"
+            for key in keys
+            if round(adjusted_weights[key], 3) != round(current_weights[key], 3)
+        ]
+        return ("Heuristic weight changes — " + ", ".join(changes)) if changes else (
+            "This rule produced no weight change at the current limits and precision."
+        )
+
     if avg_mae > 3.5:
         suggestions.append({
-            "issue": "High MAE (>3.5) indicates predictions are too optimistic or pessimistic",
-            "recommendation": "Consider increasing form weight and decreasing season_avg weight"
+            "issue": "Mean absolute error is above 3.5 points",
+            "recommendation": adjustment_summary(("form", "season_avg")),
         })
-        current_weights['form'] = min(0.25, current_weights['form'] + 0.03)
-        current_weights['season_avg'] = max(0.05, current_weights['season_avg'] - 0.02)
-    
     if avg_correlation < 0.5:
         suggestions.append({
-            "issue": "Low correlation (<0.5) suggests model factors don't align with reality",
-            "recommendation": "Boost fixture_difficulty and ict_index weights"
+            "issue": "Prediction-to-result correlation is below 0.5",
+            "recommendation": adjustment_summary(("fixture_difficulty", "ict_index")),
         })
-        current_weights['fixture_difficulty'] = min(0.20, current_weights['fixture_difficulty'] + 0.03)
-        current_weights['ict_index'] = min(0.12, current_weights['ict_index'] + 0.02)
-    
+
     # Analyze error bias
     for result in analysis['individual_results']:
         if result['avg_error'] < -1.5:
@@ -407,16 +429,13 @@ def suggest_weight_adjustments() -> Dict:
                 "recommendation": "Model is too conservative - consider increasing goal/assist expectations"
             })
     
-    # Normalize weights
-    total = sum(current_weights.values())
-    adjusted_weights = {k: round(v / total, 3) for k, v in current_weights.items()}
-    
     return {
         "analysis": analysis,
         "averages": analysis.get("averages", {}),
         "gameweeks_analyzed": analysis.get("gameweeks_analyzed", []),
-        "current_weights": PREDICTION_WEIGHTS,
+        "current_weights": current_weights,
         "suggested_weights": adjusted_weights,
+        "weights_changed": adjusted_weights != current_weights,
         "suggestions": suggestions,
         "performance_grade": _grade_performance(avg_mae, avg_correlation)
     }

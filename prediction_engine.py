@@ -161,9 +161,9 @@ class PredictionEngine:
     v4: Poisson-based, multi-window form, xG delta regression,
         DGW-aware starter tiers, position-aware FDR.
     """
-    def __init__(self):
-        self.bootstrap = fetch_bootstrap()
-        self.fixtures = fetch_fixtures()
+    def __init__(self, *, require_fresh_fpl=False):
+        self.bootstrap = fetch_bootstrap(allow_stale=not require_fresh_fpl)
+        self.fixtures = fetch_fixtures(allow_stale=not require_fresh_fpl)
         self.players = build_player_map(self.bootstrap)
         self.teams = build_team_map(self.bootstrap)
 

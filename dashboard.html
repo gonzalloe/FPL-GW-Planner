@@ -1250,8 +1250,8 @@ table tr:hover { background:var(--surface2); }
         <span id="theme-toggle-thumb" style="position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:var(--gradient-accent);transition:transform .3s cubic-bezier(.34,1.56,.64,1);display:flex;align-items:center;justify-content:center;font-size:10px;box-shadow:0 2px 6px var(--accent-glow);">🌙</span>
       </button>
     </div>
-    <div id="refresh-status">Data: --</div>
-    <button class="btn btn-secondary" style="margin-top:6px;padding:4px 10px;font-size:10px;width:100%;" onclick="manualRefresh()">🔄 Refresh Data</button>
+    <div id="refresh-status" role="status">Data: --</div>
+    <button id="refresh-btn" class="btn btn-secondary" style="margin-top:6px;padding:4px 10px;font-size:10px;width:100%;" onclick="manualRefresh()">🔄 Refresh Data</button>
   </div>
 </nav>
 
@@ -1699,7 +1699,7 @@ table tr:hover { background:var(--surface2); }
       </div>
       <div id="model-suggestions" style="margin-bottom:16px;padding:12px;background:var(--surface2);border-radius:var(--radius-sm);font-size:13px;"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-primary" onclick="applyWeightSuggestions()" style="font-size:12px;padding:6px 14px;">Apply Suggested Weights</button>
+        <button id="model-apply-btn" class="btn btn-primary" onclick="applyWeightSuggestions()" style="font-size:12px;padding:6px 14px;">Apply Suggested Weights</button>
         <button class="btn btn-secondary" onclick="showWeightDetails()" style="font-size:12px;padding:6px 14px;">View Details</button>
         <button onclick="document.getElementById('model-analysis-result').style.display='none'" style="font-size:12px;padding:6px 14px;border-radius:6px;background:var(--surface3);color:var(--text2);border:1px solid var(--border);cursor:pointer;">Close</button>
       </div>
@@ -2414,7 +2414,8 @@ async function analyzeModelPerformance() {
     }
     const d = job.result;
     MODEL_ANALYSIS_DATA = d;
-    
+    document.getElementById('model-apply-btn').disabled = !d.weights_changed;
+
     // Display metrics (defensive: check multiple possible locations)
     const avg = d.averages || d.analysis?.averages || {};
     const mae = avg.mae ?? d.analysis?.individual_results?.[0]?.mae;
@@ -2427,15 +2428,17 @@ async function analyzeModelPerformance() {
     
     // Display suggestions
     const suggestionsDiv = document.getElementById('model-suggestions');
+    const weeks = (d.gameweeks_analyzed || []).map(gw => 'GW' + Number(gw)).join(', ');
+    const coverage = weeks ? `<p style="margin:0 0 8px;">Completed gameweeks analyzed — ${weeks}.</p>` : '';
     if (d.suggestions && d.suggestions.length > 0) {
       let html = '<h4 style="font-size:13px;margin:0 0 8px 0;color:var(--accent);">Recommendations:</h4><ul style="margin:0;padding-left:18px;">';
       d.suggestions.forEach(s => {
         html += `<li style="margin:6px 0;"><strong>${escapeHtml(s.issue)}</strong><br><span style="color:var(--text3);">${escapeHtml(s.recommendation)}</span></li>`;
       });
       html += '</ul>';
-      suggestionsDiv.innerHTML = html;
+      suggestionsDiv.innerHTML = coverage + html;
     } else {
-      suggestionsDiv.innerHTML = '<p style="color:var(--accent);margin:0;">✓ Model performance is good. No adjustments needed.</p>';
+      suggestionsDiv.innerHTML = coverage + '<p style="margin:0;">The analyzer proposed no weight changes.</p>';
     }
     
     document.getElementById('model-analysis-loading').style.display = 'none';
@@ -2631,14 +2634,14 @@ async function viewFplRulesHistory() {
 }
 
 async function applyWeightSuggestions() {
-  if (!MODEL_ANALYSIS_DATA || !MODEL_ANALYSIS_DATA.suggested_weights) {
-    alert('No weight suggestions available');
+  if (!MODEL_ANALYSIS_DATA?.weights_changed) {
+    alert('No weight changes were suggested.');
     return;
   }
   
   if (!confirm('Apply suggested weights and regenerate predictions? New xPts will be calculated using the updated weights.')) return;
   
-  const applyBtn = document.querySelector('[onclick="applyWeightSuggestions()"]');
+  const applyBtn = document.getElementById('model-apply-btn');
   if (applyBtn) { applyBtn.disabled = true; applyBtn.textContent = '⏳ Applying...'; }
   
   try {
@@ -2796,7 +2799,7 @@ function clearPredictionLoading() {
   predictionRetryTimer = null;
 }
 
-async function loadData() {
+async function loadData({fresh = false} = {}) {
   const loadToken = AUTH_TOKEN;
   const loadId = ++predictionLoadId;
   const isCurrentLoad = () => loadId === predictionLoadId && loadToken === AUTH_TOKEN;
@@ -2807,9 +2810,9 @@ async function loadData() {
   // snapshot from the last successful load (<= 10 min old), render it instantly
   // so the user NEVER sees a "server is waking up" screen. We still fetch fresh
   // data in the background and re-render when it arrives.
-  let _swrHydrated = false;
+  let _swrHydrated = Boolean(fresh && DATA?.predictions);
   try {
-    const raw = sessionStorage.getItem('fpl_preds_snapshot_v2');
+    const raw = fresh ? null : sessionStorage.getItem('fpl_preds_snapshot_v2');
     if (raw) {
       const snap = JSON.parse(raw);
       const ageMs = Date.now() - (snap.__savedAt || 0);
@@ -2850,7 +2853,7 @@ async function loadData() {
 
   // Try cached predictions first
   try {
-    const r = await fetch('/api/predictions', {headers: authHeaders(), cache: 'default'});
+    const r = await fetch('/api/predictions', {headers: authHeaders(), cache: fresh ? 'no-store' : 'default'});
     if (r.ok) {
       const received = await r.json();
       if (!isCurrentLoad()) return;
@@ -5410,50 +5413,70 @@ function renderTransfersTab() {
 
 let MANUAL_REFRESH_RUNNING = false;
 async function manualRefresh() {
-  if (MANUAL_REFRESH_RUNNING) {
-    console.warn('[REFRESH] Already running.');
-    return;
-  }
+  if (MANUAL_REFRESH_RUNNING) return;
   MANUAL_REFRESH_RUNNING = true;
   const btn = document.getElementById('refresh-btn');
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = 'Refreshing...';
-  }
+  const label = document.getElementById('refresh-status');
+  btn.disabled = true;
+  btn.textContent = 'Refreshing…';
   try {
-    const r = await fetch('/api/refresh', {
-      cache: 'no-store'
-    });
-    if (!r.ok) {
-      throw new Error(`HTTP ${r.status}`);
+    if (AUTH_USER?.plan === 'admin') {
+      const response = await fetch('/api/refresh', {headers: authHeaders(), cache: 'no-store'});
+      if (!response.ok && response.status !== 409) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.error || 'Could not start refresh (HTTP ' + response.status + ').');
+      }
+
+      const waitUntil = Date.now() + 5 * 60 * 1000;
+      while (true) {
+        const status = await updateRefreshStatus();
+        if (!status) throw new Error('Could not check refresh progress.');
+        if (!status.running) {
+          if (status.last_error) throw new Error(status.last_error);
+          break;
+        }
+        if (Date.now() >= waitUntil) throw new Error('Refresh is still running. Check back shortly.');
+        await new Promise(resolve => setTimeout(resolve, 4000));
+      }
     }
-    updateRefreshStatus();
-    setTimeout(() => {
-      location.reload();
-    }, 3000);
-  } catch (e) {
-    console.error('[REFRESH] Failed:', e);
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = 'Refresh';
-    }
+    await loadData({fresh: true});
+    await updateRefreshStatus();
+  } catch (error) {
+    label.textContent = error.message;
+  } finally {
     MANUAL_REFRESH_RUNNING = false;
+    btn.disabled = false;
+    btn.textContent = '🔄 Refresh Data';
   }
 }
 
 async function updateRefreshStatus() {
   try {
-    const r = await fetch('/api/refresh-status');
-    const s = await r.json();
+    const response = await fetch('/api/refresh-status', {cache: 'no-store'});
+    if (!response.ok) return null;
+    const status = await response.json();
     const el = document.getElementById('refresh-status');
-    if (el && s.seconds_ago != null) {
-      const mins = Math.floor(s.seconds_ago / 60);
-      const hrs = Math.floor(mins / 60);
-      el.textContent = hrs > 0 ? `Updated ${hrs}h ${mins % 60}m ago` : `Updated ${mins}m ago`;
-    }
-  } catch(e) {}
+    const mins = Math.floor(status.seconds_ago / 60);
+    const hrs = Math.floor(mins / 60);
+    const age = hrs > 0 ? `${hrs}h ${mins % 60}m` : `${mins}m`;
+    const timestamp = status.seconds_ago == null ? 'No forecast saved' :
+      `${status.stale ? 'Cached' : 'Updated'} ${status.gameweek ? 'GW' + status.gameweek + ' · ' : ''}${age} ago`;
+    const target = status.target_gameweek && status.target_gameweek !== status.gameweek
+      ? ` · GW${status.target_gameweek} due` : '';
+    const progress = status.running ? ' · Refreshing…' : status.last_error ? ' · Refresh failed' : '';
+    el.textContent = timestamp + target + progress;
+    return status;
+  } catch (error) {
+    return null;
+  }
 }
-setInterval(updateRefreshStatus, 60000);
+setInterval(async () => {
+  const status = await updateRefreshStatus();
+  if (!MANUAL_REFRESH_RUNNING && DATA?.generated_at && status?.last_refresh &&
+      DATA.generated_at !== status.last_refresh) {
+    await loadData({fresh: true});
+  }
+}, 60000);
 
 // ── Season-wide Chip Analysis ──
 let SEASON_CHIPS_LOADING = false;
