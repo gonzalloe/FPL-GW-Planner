@@ -1516,6 +1516,7 @@ table tr:hover { background:var(--surface2); }
       </div>
 
       <!-- FPL-style pitch view of current squad -->
+      <p id="sim-fh-restored" hidden style="margin:0 0 12px;color:var(--text2);font-size:12px;"></p>
       <div class="card" style="margin-bottom:16px;">
         <div class="card-header"><h3>Your Squad — Click to sell · Drag to swap · Double-click for Captain</h3><div style="display:flex;gap:8px;align-items:center;"><button class="best-xi-btn" onclick="recommendBestXI()" title="Auto-pick best starting XI + optimal captain based on xPts">⚡ Optimize XI</button><span id="sim-squad-info" style="font-size:12px;color:var(--text3);"></span></div></div>
         <div id="sim-pitch" style="min-height:360px;"><p style="color:rgba(255,255,255,.5);text-align:center;padding-top:40px;">Import your team first</p></div>
@@ -3765,6 +3766,7 @@ async function loadMyTeam() {
   difyConversationId = null;
   PLANNER_DATA = null;
   TRANSFER_QUEUE = [];
+  SIM_FH_GW = null;
   loadingEl.style.display = '';
 
   try {
@@ -3915,88 +3917,60 @@ function updateSimulatorFreeTransferDisplay() {
 
 
 // ── Simulator: FPL-style pitch ──
+function simulatorPlanningGW() {
+  return Number(MY_TEAM_DATA?.info?.planning_gw || DATA?.gameweek || 1);
+}
+
+function renderSimulatorChipOptions(targetGW) {
+  const chipSel = document.getElementById('sim-chip-select');
+  if (!chipSel) return;
+
+  const codeByName = {bboost:'BB', '3xc':'TC', freehit:'FH', free_hit:'FH', wildcard:'WC'};
+  const picksGW = Number(MY_TEAM_DATA.debug_fpl?.picks_event_returned);
+  const activeCode = targetGW === picksGW ? codeByName[MY_TEAM_DATA.active_chip] : null;
+  const firstGW = targetGW < 20 ? 1 : 20;
+  const used = new Set((MY_TEAM_DATA.chips_used || []).filter(chip =>
+    Number(chip.event ?? chip.gw) >= firstGW
+  ).filter(chip =>
+    Number(chip.event ?? chip.gw) <= (firstGW === 1 ? 19 : 38)
+  ).map(chip => codeByName[chip.name] || chip.name));
+
+  chipSel.innerHTML = '<option value="">None</option>';
+  for (const [code, name] of [['WC','Wildcard'], ['FH','Free Hit'], ['BB','Bench Boost'], ['TC','Triple Captain']]) {
+    const option = document.createElement('option');
+    option.value = code;
+    const blockedFreeHit = code === 'FH' && targetGW === 20 && (MY_TEAM_DATA.chips_used || []).some(
+      chip => codeByName[chip.name] === 'FH' && Number(chip.event ?? chip.gw) === 19
+    );
+    option.disabled = code !== activeCode && (used.has(code) || blockedFreeHit);
+    option.textContent = name + (code === activeCode ? ' (Active GW' + targetGW + ')' :
+      used.has(code) ? ' (Used)' : blockedFreeHit ? ' (Unavailable GW20)' : '');
+    chipSel.appendChild(option);
+  }
+  chipSel.value = activeCode || '';
+}
+
 function initSimulator() {
   if (!MY_TEAM_DATA) return;
   const gwSel = document.getElementById('sim-gw-select');
-  if (gwSel && gwSel.options.length <= 1) {
-    const currentGW = DATA?.gameweek || 33;
+  const firstGW = simulatorPlanningGW();
+  if (gwSel && Number(gwSel.options[0]?.value) !== firstGW) {
     gwSel.innerHTML = '';
-    for (let gw = currentGW; gw <= Math.min(currentGW + 5, 38); gw++) {
+    for (let gw = firstGW; gw <= Math.min(firstGW + 5, 38); gw++) {
       const opt = document.createElement('option');
       opt.value = gw; opt.textContent = 'GW' + gw;
       gwSel.appendChild(opt);
     }
   }
-  // Populate chip dropdown with used/available status
-  // FPL 25/26: TWO sets of chips — 1st half (GW1-19) & 2nd half (GW20-38)
-  const chipSel = document.getElementById('sim-chip-select');
-  if (chipSel) {
-    const chipsUsed = MY_TEAM_DATA.chips_used || [];
-    const activeChip = MY_TEAM_DATA.active_chip || null;
-    const chipNameMap = {'bboost':'BB','3xc':'TC','freehit':'FH','wildcard':'WC'};
-    const activeCode = activeChip ? (chipNameMap[activeChip] || activeChip.toUpperCase()) : null;
-    const currentGW = DATA?.gameweek || 33;
-    const HALF_CUTOFF = 20;
-    const currentHalf = currentGW >= HALF_CUTOFF ? 2 : 1;
-
-    // Only count chips used in the CURRENT half of the season
-    // But chips used in the CURRENT GW are "active" (not yet locked), not "used up"
-    const usedInHalf = new Set();
-    const activeInCurrentGW = new Set(); // chips activated this GW (can still change)
-    (Array.isArray(chipsUsed) ? chipsUsed : []).forEach(c => {
-      const name = typeof c === 'object' ? c.name : c;
-      const gw = typeof c === 'object' ? (c.event || c.gw) : null;
-      const code = chipNameMap[name] || name;
-      const half = (gw && gw >= HALF_CUTOFF) ? 2 : 1;
-      // If this chip was used in the current GW, treat it as "active" not "used"
-      if (gw === currentGW) {
-        activeInCurrentGW.add(code);
-      } else if (half === currentHalf) {
-        usedInHalf.add(code);
-      }
-    });
-
-    // Also check active_chip from FPL API (belt and suspenders)
-    if (activeCode) activeInCurrentGW.add(activeCode);
-
-    const allChips = [
-      {code:'WC', name:'Wildcard', used: usedInHalf.has('WC')},
-      {code:'FH', name:'Free Hit', used: usedInHalf.has('FH')},
-      {code:'BB', name:'Bench Boost', used: usedInHalf.has('BB')},
-      {code:'TC', name:'Triple Captain', used: usedInHalf.has('TC')},
-    ];
-
-    // Mark chips that are active in the current GW as selectable
-    allChips.forEach(c => {
-      if (activeInCurrentGW.has(c.code)) {
-        c.used = false;
-        c.active = true;
-        c.activeGW = currentGW;
-      }
-    });
-
-    chipSel.innerHTML = '<option value="">None</option>';
-    allChips.forEach(c => {
-      const opt = document.createElement('option');
-      opt.value = c.code;
-      if (c.active) {
-        opt.textContent = c.name + ' (Active GW' + c.activeGW + ')';
-      } else {
-        opt.textContent = c.used ? c.name + ' (Used)' : c.name;
-      }
-      opt.disabled = c.used;
-      if (c.used) opt.style.color = '#555';
-      chipSel.appendChild(opt);
-    });
-
-    // If target GW == current GW and there's an active chip, auto-select it
-    const targetGW = parseInt(document.getElementById('sim-gw-select')?.value) || currentGW;
-    if (targetGW === currentGW && activeCode) {
-      chipSel.value = activeCode;
-    }
+  const notice = document.getElementById('sim-fh-restored');
+  if (notice) {
+    const fromGW = MY_TEAM_DATA.info?.free_hit_reverted_from;
+    notice.hidden = !fromGW;
+    notice.textContent = fromGW ? 'Your permanent squad and bank are restored after GW' + fromGW + ' Free Hit.' : '';
   }
+  renderSimulatorChipOptions(Number(gwSel?.value || firstGW));
   renderSimPitch();
-  SIM_CURRENT_GW = parseInt(gwSel?.value || DATA?.gameweek || 33);
+  SIM_CURRENT_GW = Number(gwSel?.value || firstGW);
   updateSimulatorBankDisplay();
   updateSimulatorFreeTransferDisplay();
   // Restore any saved transfer state
@@ -4008,19 +3982,7 @@ async function onSimGWChange() {
   const gwSel = document.getElementById('sim-gw-select');
   const newGW = parseInt(gwSel.value);
   const chipSel = document.getElementById('sim-chip-select');
-  const chip = chipSel?.value || '';
-
-  // Reset chip — then auto-select if this is the active-chip GW
-  if (chipSel) {
-    chipSel.value = '';
-    const activeChip = MY_TEAM_DATA.active_chip || null;
-    const chipNameMap = {'bboost':'BB','3xc':'TC','freehit':'FH','wildcard':'WC'};
-    const activeCode = activeChip ? (chipNameMap[activeChip] || activeChip.toUpperCase()) : null;
-    const currentGW = DATA?.gameweek || 33;
-    if (newGW === currentGW && activeCode) {
-      chipSel.value = activeCode;
-    }
-  }
+  renderSimulatorChipOptions(newGW);
 
   // If moving away from a FH GW, revert squad to original
   if (SIM_FH_GW && newGW !== SIM_FH_GW) {
@@ -4922,6 +4884,9 @@ function loadSimState() {
     if (!raw) return;
     const state = JSON.parse(raw);
     if (!state.transfers?.length || !MY_TEAM_DATA) return;
+    const firstGW = Number(MY_TEAM_DATA.info?.planning_gw);
+    if (firstGW && ((state.gw && Number(state.gw) < firstGW) ||
+        state.transfers.some(transfer => transfer.gw != null && Number(transfer.gw) < firstGW))) return;
 
     // Validate: check that all "out" players actually exist in current squad
     const currentIds = new Set();
@@ -4952,7 +4917,8 @@ function loadSimState() {
     if (MY_TEAM_DATA.gw_summary) MY_TEAM_DATA.gw_summary.bank = getSimulatorBank();
     if (state.chip) {
       const chipSel = document.getElementById('sim-chip-select');
-      if (chipSel) chipSel.value = state.chip;
+      const option = Array.from(chipSel?.options || []).find(option => option.value === state.chip);
+      if (option && !option.disabled) chipSel.value = state.chip;
     }
     renderSimPitch();
     renderTransferQueue();

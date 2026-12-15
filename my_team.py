@@ -324,7 +324,9 @@ def fetch_my_team(team_id: int) -> dict:
     else:
         completed_gw = max(0, current_event - 1)
 
-    planning_gw = completed_gw + 1
+    next_event = next((event["id"] for event in events if event.get("is_next")), None)
+    planning_gw = max(completed_gw + 1, int(next_event or 0))
+    locked_gw = min(current_event, planning_gw - 1)
 
     result["info"]["completed_gw"] = completed_gw
     result["info"]["planning_gw"] = planning_gw
@@ -368,7 +370,7 @@ def fetch_my_team(team_id: int) -> dict:
     completed_history = [
         row
         for row in history_rows
-        if int(row.get("event", 0) or 0) <= completed_gw
+        if int(row.get("event", 0) or 0) < planning_gw
     ]
 
     starting_free_transfers = calculate_free_transfers(
@@ -413,19 +415,12 @@ def fetch_my_team(team_id: int) -> dict:
         print("[FT] Transfer endpoint failed:", repr(e))
 
     planning_transfers = []
-    completed_transfers = []
 
     if transfer_endpoint_ok:
         planning_transfers = [
             transfer
             for transfer in all_transfers
             if int(transfer.get("event", 0) or 0) == planning_gw
-        ]
-
-        completed_transfers = [
-            transfer
-            for transfer in all_transfers
-            if int(transfer.get("event", 0) or 0) == completed_gw
         ]
 
     planning_transfer_count = len(planning_transfers)
@@ -477,10 +472,11 @@ def fetch_my_team(team_id: int) -> dict:
     completed_pick_list = []
     completed_entry_history = {}
     completed_picks_status = None
+    locked_picks_error = None
 
     try:
         completed_url = (
-            f"{FPL_API_BASE}/entry/{team_id}/event/{completed_gw}/picks/"
+            f"{FPL_API_BASE}/entry/{team_id}/event/{locked_gw}/picks/"
         )
 
         completed_resp = requests.get(
@@ -500,10 +496,7 @@ def fetch_my_team(team_id: int) -> dict:
 
     except Exception as e:
         completed_data = {}
-        result["error"] = (
-            result["error"]
-            or f"Could not fetch completed GW picks: {str(e)}"
-        )
+        locked_picks_error = f"Could not fetch GW{locked_gw} picks: {str(e)}"
 
     time.sleep(0.2)
 
@@ -554,116 +547,82 @@ def fetch_my_team(team_id: int) -> dict:
     # 10. FREE HIT DETECTION
     # ================================================================
 
-    free_hit_gw = None
+    free_hit_events = {
+        int(chip["event"])
+        for chip in chips_used
+        if isinstance(chip, dict)
+        and str(chip.get("name", "")).lower() in {"freehit", "free_hit"}
+        and str(chip.get("event", "")).isdigit()
+    }
+    if completed_data.get("active_chip") in {"freehit", "free_hit"} and locked_gw not in free_hit_events:
+        free_hit_events.add(locked_gw)
+        chips_used.append({"name": "freehit", "event": locked_gw})
+        starting_free_transfers = calculate_free_transfers(completed_history, chips_used)
+        result["starting_free_transfers"] = starting_free_transfers
+        result["free_transfers"] = starting_free_transfers
 
-    for chip in chips_used:
-        if not isinstance(chip, dict):
-            continue
-
-        chip_name = str(chip.get("name", "")).lower()
-
-        try:
-            chip_event = int(chip.get("event"))
-        except (TypeError, ValueError):
-            continue
-
-        if chip_name == "freehit" and chip_event == completed_gw:
-            free_hit_gw = chip_event
-            break
-
-    # ================================================================
-    # 11. SELECT SQUAD
-    # ================================================================
-
-    picks_event = None
-
-    if free_hit_gw is not None and completed_gw > 1:
-        revert_gw = completed_gw - 1
-        revert_picks = []
-
-        try:
-            revert_url = (
-                f"{FPL_API_BASE}/entry/{team_id}/event/{revert_gw}/picks/"
-            )
-
-            revert_resp = requests.get(
-                revert_url,
-                headers=headers,
-                timeout=15,
-            )
-
-            if revert_resp.ok:
-                revert_data = revert_resp.json()
-                revert_picks = revert_data.get("picks", []) or []
-
-        except Exception:
-            revert_picks = []
-
-        if len(revert_picks) >= 15:
-            result["picks"] = revert_picks
-            result["active_chip"] = None
-            result["auto_subs"] = []
-            picks_event = revert_gw
-            result["fh_revert_from"] = completed_gw
-            result["fh_reverted_to"] = revert_gw
-
-        elif planning_picks_available:
-            result["picks"] = planning_pick_list
-            result["active_chip"] = planning_picks_data.get("active_chip")
-            result["auto_subs"] = planning_picks_data.get(
-                "automatic_subs",
-                [],
-            )
-            picks_event = planning_gw
-            result["picks_are_planning_gw"] = True
-
-        else:
-            result["picks"] = completed_pick_list
-            result["active_chip"] = None
-            result["auto_subs"] = []
-            picks_event = completed_gw
-
-    elif planning_picks_available:
+    free_hit_gw = locked_gw if locked_gw in free_hit_events else None
+    financial_eh = completed_entry_history
+    if planning_picks_available:
+        picks_event = planning_gw
         result["picks"] = planning_pick_list
         result["active_chip"] = planning_picks_data.get("active_chip")
-        result["auto_subs"] = planning_picks_data.get(
-            "automatic_subs",
-            [],
-        )
-        picks_event = planning_gw
+        result["auto_subs"] = planning_picks_data.get("automatic_subs", [])
         result["picks_are_planning_gw"] = True
-
+        financial_eh = planning_entry_history or completed_entry_history
+        if free_hit_gw is not None:
+            financial_eh = {
+                **next((row for row in history_rows if int(row.get("event") or 0) == planning_gw), {}),
+                **planning_entry_history,
+            }
+            if financial_eh.get("bank") is None:
+                result["error"] = f"FPL has not published your GW{planning_gw} bank after Free Hit. Try importing again."
+                return result
+    elif free_hit_gw is not None:
+        revert_gw = free_hit_gw - 1
+        while revert_gw in free_hit_events:
+            revert_gw -= 1
+        try:
+            revert_resp = requests.get(
+                f"{FPL_API_BASE}/entry/{team_id}/event/{revert_gw}/picks/",
+                headers=headers, timeout=15,
+            )
+            revert_resp.raise_for_status()
+            revert_data = revert_resp.json()
+            revert_picks = revert_data.get("picks") or []
+            previous_history = next(
+                (row for row in history_rows if int(row.get("event") or 0) == revert_gw), {}
+            )
+            financial_eh = {**previous_history, **(revert_data.get("entry_history") or {})}
+            if len(revert_picks) != 15 or financial_eh.get("bank") is None:
+                raise ValueError("Incomplete pre-Free Hit squad or bank")
+        except (requests.RequestException, ValueError, TypeError, AttributeError):
+            result["error"] = f"Could not restore your permanent squad and bank after GW{free_hit_gw} Free Hit. Try importing again."
+            return result
+        picks_event = revert_gw
+        result["picks"] = revert_picks
+        result["fh_revert_from"] = free_hit_gw
+        result["fh_reverted_to"] = revert_gw
+        result["info"]["free_hit_reverted_from"] = free_hit_gw
+        result["info"]["free_hit_reverted_to"] = revert_gw
     else:
+        picks_event = locked_gw
         result["picks"] = completed_pick_list
-        result["active_chip"] = completed_data.get("active_chip")
-        result["auto_subs"] = completed_data.get(
-            "automatic_subs",
-            [],
-        )
-        picks_event = completed_gw
-        result["picks_are_planning_gw"] = False
-
-    # ================================================================
-    # 12. FINANCIAL STATE
-    # ================================================================
-
-    financial_eh = completed_entry_history
-
-    if planning_picks_available and planning_entry_history:
-        if (
-            planning_entry_history.get("bank") is not None
-            or planning_entry_history.get("value") is not None
-        ):
-            financial_eh = planning_entry_history
+        result["error"] = result["error"] or locked_picks_error
 
     bank_raw = financial_eh.get("bank")
     value_raw = financial_eh.get("value")
-
     if bank_raw is None:
         bank_raw = entry.get("last_deadline_bank", 0)
-
     if value_raw is None:
-        value_raw = entry.get("last_deadline_value", 0)
+        if free_hit_gw is not None and not planning_picks_available:
+            restored_ids = {pick["element"] for pick in result["picks"]}
+            value_raw = sum(
+                player.get("now_cost") or 0 for player in bootstrap_data.get("elements", [])
+                if player.get("id") in restored_ids
+            ) + bank_raw
+        else:
+            value_raw = entry.get("last_deadline_value", 0)
 
     # ================================================================
     # 13. GW SUMMARY
@@ -673,22 +632,10 @@ def fetch_my_team(team_id: int) -> dict:
         "event": planning_gw,
         "completed_event": completed_gw,
         "planning_event": planning_gw,
-        "points": financial_eh.get(
-            "points",
-            completed_entry_history.get("points", 0),
-        ),
-        "total_points": financial_eh.get(
-            "total_points",
-            completed_entry_history.get("total_points", 0),
-        ),
-        "rank": financial_eh.get(
-            "rank",
-            completed_entry_history.get("rank", 0),
-        ),
-        "overall_rank": financial_eh.get(
-            "overall_rank",
-            completed_entry_history.get("overall_rank", 0),
-        ),
+        "points": completed_entry_history.get("points", 0),
+        "total_points": completed_entry_history.get("total_points", 0),
+        "rank": completed_entry_history.get("rank", 0),
+        "overall_rank": completed_entry_history.get("overall_rank", 0),
         "bank": float(bank_raw or 0) / 10,
         "value": float(value_raw or 0) / 10,
         "event_transfers": (

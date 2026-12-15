@@ -72,3 +72,36 @@ test('Unknown selling prices are explicitly labeled as estimates',()=>{
   context.updateSimulatorBankDisplay();
   assert.equal(element.textContent,'Bank (estimated): £3.0m');
 });
+
+test('Simulator starts from the imported planning GW and treats last GW Free Hit as used',()=>{
+  const chipSelect = {options: [], set innerHTML(value) { this.options = []; },
+    appendChild(option) { this.options.push(option); }};
+  const context = {
+    DATA: {gameweek: 15},
+    MY_TEAM_DATA: {info: {planning_gw: 16}, active_chip: 'freehit',
+      debug_fpl: {picks_event_returned: 15}, chips_used: [{name:'freehit', event:15}]},
+    document: {getElementById: () => chipSelect, createElement: () => ({})},
+  };
+  vm.createContext(context);
+  for (const name of ['simulatorPlanningGW', 'renderSimulatorChipOptions']) {
+    vm.runInContext(source.match(new RegExp(`function ${name}\\([^]*?\\n\\}`))[0], context);
+  }
+  assert.equal(context.simulatorPlanningGW(), 16);
+  context.renderSimulatorChipOptions(16);
+  assert.equal(chipSelect.value, '');
+  assert.equal(chipSelect.options.find(option => option.value === 'FH').disabled, true);
+  context.renderSimulatorChipOptions(20);
+  assert.equal(chipSelect.options.find(option => option.value === 'FH').disabled, false);
+});
+
+test('Saved transfers for the locked Free Hit GW are not replayed on the restored squad',()=>{
+  const saved = {gw: '15', chip: 'FH', transfers: [{gw: 15, out_id: 1, in_id: 2, in_player_full: {}}]};
+  const context = {MY_TEAM_DATA: {info: {planning_gw: 16}, starters: [{player_id: 1}], bench: []},
+    TRANSFER_QUEUE: [], simulatorStorageKey: () => 'test',
+    localStorage: {getItem: () => JSON.stringify(saved)}, console};
+  vm.createContext(context);
+  vm.runInContext(source.match(/function loadSimState\([^]*?\n\}/)[0],context);
+  context.loadSimState();
+  assert.equal(context.TRANSFER_QUEUE.length, 0);
+  assert.equal(context.MY_TEAM_DATA.starters[0].player_id, 1);
+});

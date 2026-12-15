@@ -66,6 +66,54 @@ class TeamIDPlannerTests(unittest.TestCase):
         self.assertEqual(data['free_transfers'],2)
         self.assertIsNone(data['free_transfers_remaining'])
 
+    def test_planning_import_restores_free_hit_squad_while_gameweek_is_live_or_finished(self):
+        for finished, published, revert_available, chip_in_history in (
+            (False, False, True, True),
+            (False, False, True, False),
+            (True, False, True, True),
+            (True, True, True, True),
+            (False, False, False, True),
+        ):
+            with self.subTest(finished=finished, published=published, revert_available=revert_available,
+                              chip_in_history=chip_in_history):
+                def get(url, **kwargs):
+                    status = 200
+                    payload = {"current_event": 15}
+                    if url.endswith('bootstrap-static/'):
+                        payload = {"events": [{"id": 15, "finished": finished},
+                                              {"id": 16, "is_next": True}]}
+                    elif url.endswith('/history/'):
+                        payload = {"current": [{"event": 14}, {"event": 15, "event_transfers": 12}],
+                                   "chips": [{"name": "freehit", "event": 15}] if chip_in_history else []}
+                    elif url.endswith('/transfers/'):
+                        payload = []
+                    elif '/picks/' in url:
+                        gw = int(url.split('/event/')[1].split('/')[0])
+                        status = 404 if (gw == 16 and not published or gw == 14 and not revert_available) else 200
+                        payload = {"picks": [{"element": gw * 100 + i, "position": i + 1} for i in range(15)],
+                                   "active_chip": "freehit" if gw == 15 else None,
+                                   "entry_history": {"bank": {14: 31, 15: 11, 16: 27}[gw], "value": 1010}}
+                    response = Mock(ok=status == 200, status_code=status)
+                    response.json.return_value = payload
+                    if status == 404:
+                        import requests
+                        response.raise_for_status.side_effect = requests.HTTPError("unpublished")
+                    return response
+
+                with patch('my_team.requests.get', side_effect=get), patch('my_team.time.sleep'):
+                    data = fetch_public_team(101)
+                if not revert_available:
+                    self.assertIn("Could not restore", data["error"])
+                    self.assertEqual(data["picks"], [])
+                    continue
+                squad_gw = 16 if published else 14
+                self.assertIsNone(data["error"])
+                self.assertEqual(data["info"]["planning_gw"], 16)
+                self.assertEqual([p["element"] for p in data["picks"]], list(range(squad_gw * 100, squad_gw * 100 + 15)))
+                self.assertEqual(data["gw_summary"]["bank"], 2.7 if published else 3.1)
+                self.assertIsNone(data["active_chip"])
+                self.assertEqual(data["chips"][0]["event"], 15)
+
     def setUp(self):
         self.bootstrap, self.teams, self.players, self.preds, self.fixtures, self.team = context()
         for manager in (
