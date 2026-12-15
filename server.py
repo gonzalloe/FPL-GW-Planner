@@ -187,7 +187,7 @@ def cached_response(ttl_seconds: int = 60, key_prefix: str = ""):
             # Build cache key from endpoint + query string
             user = getattr(request, "_plan_user", {})
             identity = user.get("email", "public")
-            if key_prefix == "season-chips":
+            if key_prefix in {"season-chips", "chip-result"}:
                 identity = (identity, user.get("team_id"))
             cache_key = f"{key_prefix or f.__name__}:{identity}:{request.full_path}"
             now = time.time()
@@ -2539,6 +2539,31 @@ def api_simulate_transfer():
             "error": "Internal server error"
         }), 500
     
+
+@app.route("/api/chip-result/<int:gw>")
+@require_premium
+@limiter.limit("20 per minute")
+@cached_response(ttl_seconds=900, key_prefix="chip-result")
+def api_chip_result(gw):
+    """Compare one completed chip week for the account's imported team."""
+    from chip_results import ChipResultUnavailable, compare_used_chip
+
+    team_id = request._plan_user.get("team_id")
+    if not team_id:
+        return jsonify({"error": "Import your FPL Team ID to compare used chips."}), 400
+    if not 1 <= gw <= 38:
+        return jsonify({"error": "Invalid gameweek."}), 400
+    try:
+        return jsonify(compare_used_chip(int(team_id), gw, fetch_bootstrap()))
+    except ChipResultUnavailable as exc:
+        return jsonify({"error": str(exc)}), 422
+    except requests.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 404:
+            return jsonify({"error": "FPL has no saved lineup for this comparison."}), 422
+        return jsonify({"error": "FPL results are temporarily unavailable."}), 503
+    except (requests.RequestException, ValueError, TypeError, KeyError):
+        return jsonify({"error": "FPL results are temporarily unavailable."}), 503
+
 
 @app.route("/api/season-chips")
 @require_premium

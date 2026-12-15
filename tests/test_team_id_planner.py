@@ -266,3 +266,72 @@ class TransferPriceTests(unittest.TestCase):
         result=player_transfer_prices({}, {'element':1},5.2)
         self.assertIsNone(result['selling_price'])
         self.assertEqual(result['selling_price_source'],'unknown')
+
+
+class UsedChipComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.picks = [{"element": pid, "position": pid,
+                       "is_captain": pid == 5, "is_vice_captain": pid == 6}
+                      for pid in range(1, 16)]
+        self.positions = dict(enumerate([1, 2, 2, 2, 3, 3, 3, 3, 3, 4, 4, 1, 4, 2, 2], 1))
+        self.stats = {pid: {"minutes": 90, "total_points": 4} for pid in self.positions}
+        self.bootstrap = {"events": [{"id": 15, "finished": True, "data_checked": True}],
+                          "elements": [{"id": pid, "element_type": pos} for pid, pos in self.positions.items()]}
+
+    def test_all_four_chips_compare_the_recorded_points_to_the_expected_lineup(self):
+        import chip_results
+
+        for chip, actual, baseline_gw in (("freehit", 41, 14), ("wildcard", 60, 13),
+                                          ("3xc", 52, 15), ("bboost", 64, 15)):
+            with self.subTest(chip=chip):
+                previous = [{"event": 14, "name": "freehit"}] if chip == "wildcard" else []
+                history = {"chips": previous + [{"event": 15, "name": chip}]}
+                data = [history, {"entry_history": {"points": actual}, "picks": self.picks}]
+                if baseline_gw != 15:
+                    data.append({"picks": self.picks})
+                with patch.object(chip_results, "_entry_data", side_effect=data) as entry, \
+                     patch.object(chip_results, "fetch_gameweek_live", return_value={
+                         "elements": [{"id": pid, "stats": row} for pid, row in self.stats.items()]
+                     }):
+                    result = chip_results.compare_used_chip(101, 15, self.bootstrap)
+
+                self.assertEqual(result["without_chip_points"], 48)
+                self.assertEqual(result["difference"], actual - 48)
+                self.assertEqual(result["baseline_gw"], baseline_gw)
+                entry.assert_called_with(101, f"event/{baseline_gw}/picks/")
+
+    def test_replay_uses_legal_autosubs_and_doubles_vice_captain(self):
+        from chip_results import _no_chip_score
+
+        for pid in (1, 2, 5):
+            self.stats[pid] = {"minutes": 0, "total_points": 0}
+        self.stats[6]["total_points"] = 8
+        self.stats[12]["total_points"] = 2
+        self.stats[13]["total_points"] = 7
+        self.stats[14]["total_points"] = 3
+        self.assertEqual(_no_chip_score(self.picks, self.stats, self.positions), 56)
+        self.stats[5] = {"minutes": 0, "red_cards": 1, "total_points": -3}
+        self.assertEqual(_no_chip_score(self.picks, self.stats, self.positions), 35)
+
+    def test_provisional_points_are_not_compared(self):
+        import chip_results
+        self.bootstrap["events"][0]["data_checked"] = False
+        with patch.object(chip_results, "_entry_data") as entry, \
+             self.assertRaisesRegex(chip_results.ChipResultUnavailable, "finalizes"):
+            chip_results.compare_used_chip(101, 15, self.bootstrap)
+        entry.assert_not_called()
+
+    def test_comparison_endpoint_uses_the_authenticated_accounts_imported_team(self):
+        user = {"email": "coach@example.test", "plan": "premium", "team_id": 101}
+        with (
+            patch.object(server, "_ensure_refresh_thread"),
+            patch.object(server, "_auto_setup_accounts"),
+            patch.object(server, "_get_auth_user", return_value=user),
+            patch.object(server, "fetch_bootstrap", return_value=self.bootstrap),
+            patch.dict(server._response_cache, clear=True),
+            patch("chip_results.compare_used_chip", return_value={"gameweek": 15, "difference": -7}) as compare,
+        ):
+            response = server.app.test_client().get("/api/chip-result/15?id=999")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["difference"], -7)
+        compare.assert_called_once_with(101, 15, self.bootstrap)

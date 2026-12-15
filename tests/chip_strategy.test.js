@@ -71,3 +71,16 @@ test('Missing scores and exhausted chip inventory have distinct states', () => {
   assert.match(summary(), /No chips left/);
   assert.equal(elements.get('chip-heatmap-card').style.display, 'none');
 });
+
+test('Used chip result shows a negative impact and distinguishes unavailable scores', () => {
+  const {context} = dashboard();
+  vm.runInContext(source.match(/function renderUsedChipResult\([^]*?\n\}/)[0], context);
+  const row = {};
+  context.renderUsedChipResult(row, {actual_points: 53, without_chip_points: 60, difference: -7});
+  assert.match(row.innerHTML, /53/);
+  assert.match(row.innerHTML, /60/);
+  assert.match(row.innerHTML, /var\(--red\).*?-7/);
+  context.renderUsedChipResult(row, {error:'GW15 results are pending <final points>'});
+  assert.match(row.innerHTML, /pending &lt;final points&gt;/);
+  assert.doesNotMatch(row.innerHTML, /-7/);
+});

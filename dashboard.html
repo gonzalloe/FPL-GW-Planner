@@ -1311,6 +1311,11 @@ table tr:hover { background:var(--surface2); }
     <div id="chip-sequence"><p style="color:var(--text3);font-size:13px;">Analyze the remaining gameweeks in this half to get a chip schedule.</p></div>
   </div>
 
+  <section class="card" id="chip-results-card" hidden style="margin-bottom:20px;">
+    <div class="card-header"><h3>Used Chip Results</h3></div>
+    <div id="chip-results"></div>
+  </section>
+
   <!-- Per-chip analysis cards -->
   <div class="chip-grid" id="chip-cards"></div>
 
@@ -3785,6 +3790,12 @@ async function loadMyTeam() {
       return;
     }
 
+    const chipResults = document.getElementById('chip-results-card');
+    if (chipResults) {
+      chipResults.hidden = true;
+      const results = document.getElementById('chip-results');
+      if (results) results.innerHTML = '';
+    }
     MY_TEAM_DATA = data;
     renderGameweekDeadlines();
     MY_TEAM_ORIGINAL = JSON.parse(JSON.stringify(data));
@@ -5536,6 +5547,7 @@ async function loadSeasonChips() {
 
     // Normal in-season rendering.
     renderSeasonChips(data);
+    void loadUsedChipResults(data.user_chips_used || []);
 
   } catch (e) {
     console.error('[CHIP] Analysis request failed:', e);
@@ -5553,6 +5565,62 @@ async function loadSeasonChips() {
     if (btn) {
       btn.disabled = false;
       btn.textContent = 'Analyze Season';
+    }
+  }
+}
+
+function renderUsedChipResult(row, result) {
+  if (result.error) {
+    row.innerHTML = `<td colspan="3" style="color:var(--text2);">${escapeHtml(result.error)}</td>`;
+    return;
+  }
+  const delta = result.difference;
+  const color = delta < 0 ? 'var(--red)' : delta > 0 ? 'var(--accent)' : 'var(--text2)';
+  row.innerHTML = `<td>${result.actual_points}</td><td>${result.without_chip_points}</td>
+    <td style="color:${color};font-weight:700;">${delta > 0 ? '+' : ''}${delta}</td>`;
+}
+
+async function loadUsedChipResults(chips) {
+  const card = document.getElementById('chip-results-card');
+  const content = document.getElementById('chip-results');
+  const names = {FH:'Free Hit', WC:'Wildcard', BB:'Bench Boost', TC:'Triple Captain'};
+  const authToken = AUTH_TOKEN;
+  const used = chips.map(chip => ({name: names[chip.code], gw: Number(chip.gw)}))
+    .filter(chip => chip.name && Number.isInteger(chip.gw) && chip.gw >= 1 && chip.gw <= 38)
+    .sort((a, b) => b.gw - a.gw);
+  card.hidden = !used.length;
+  content.replaceChildren();
+  if (!used.length) return;
+
+  content.innerHTML = `<div class="tbl-wrap"><table>
+    <thead><tr><th>Chip</th><th>Actual pts</th><th>Without chip (replay)</th><th>Impact</th></tr></thead>
+    <tbody>${used.map(({name, gw}) => `<tr><th scope="row">${name} · GW${gw}</th>
+      <td colspan="3" style="color:var(--text3);">Loading…</td></tr>`).join('')}</tbody></table></div>
+    <details style="margin-top:12px;font-size:12px;color:var(--text2);">
+      <summary>How the comparison works</summary>
+      <p>Scores use actual player points before transfer hits. Bench Boost and Triple Captain use the same submitted squad with normal substitutions and captaincy. Free Hit and Wildcard replay the pre-chip lineup, bench order and captain for that gameweek with no transfers. Wildcard impact here covers one gameweek.</p>
+    </details>`;
+
+  const rows = content.querySelectorAll('tbody tr');
+  for (const [index, chip] of used.entries()) {
+    const row = rows[index];
+    if (!content.contains(row) || authToken !== AUTH_TOKEN) return;
+    const label = row.firstElementChild;
+    let result;
+    try {
+      const response = await fetch('/api/chip-result/' + chip.gw, {
+        headers: authHeaders(), cache: 'no-store', signal: AbortSignal.timeout(40000)
+      });
+      result = await response.json();
+      if (!response.ok && !result.error) throw new Error();
+    } catch {
+      result = {error:'Could not load this comparison. Run Analyze Season again to retry.'};
+    }
+    if (!content.contains(row) || authToken !== AUTH_TOKEN) return;
+    renderUsedChipResult(row, result);
+    row.prepend(label);
+    if (result.baseline_gw && result.baseline_gw !== result.gameweek) {
+      label.append(document.createElement('br'), 'Baseline · GW' + result.baseline_gw + ' lineup');
     }
   }
 }
